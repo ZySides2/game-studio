@@ -1,0 +1,226 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentCheckpointV2",
+  "type": "object",
+  "required": [
+    "operation_id",
+    "task_id",
+    "agent_id",
+    "lease_epoch",
+    "status",
+    "approach_strategy",
+    "completed",
+    "remaining",
+    "modified_files",
+    "current_state",
+    "test_result",
+    "risks",
+    "instructions_for_successor"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "operation_id": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "agent_id": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 64,
+      "description": "Identificador dinâmico referenciando public.agents(id), sem enum fixo."
+    },
+    "lease_epoch": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Fencing token da execução que produziu este checkpoint."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "in_progress",
+        "ready_for_validation",
+        "handoff_limit",
+        "handoff_429",
+        "completed",
+        "failed"
+      ]
+    },
+    "approach_strategy": {
+      "type": "string",
+      "minLength": 10
+    },
+    "completed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "remaining": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "modified_files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "action",
+          "from_version",
+          "to_version",
+          "summary"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "create",
+              "update",
+              "delete"
+            ]
+          },
+          "from_version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "to_version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "current_state": {
+      "type": "object",
+      "required": [
+        "is_runnable",
+        "exposed_debug_globals",
+        "active_contracts"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "is_runnable": {
+          "type": "boolean"
+        },
+        "exposed_debug_globals": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "active_contracts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "test_result": {
+      "type": "object",
+      "required": [
+        "executed",
+        "passed",
+        "failure_source",
+        "harness_run_id",
+        "nonce",
+        "project_snapshot_hash",
+        "tested_files",
+        "logs"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "executed": {
+          "type": "boolean"
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "failure_source": {
+          "type": "string",
+          "enum": [
+            "none",
+            "game_runtime",
+            "game_assertion",
+            "harness_error"
+          ]
+        },
+        "harness_run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nonce": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project_snapshot_hash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tested_files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "version"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "version": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        },
+        "fps_measured": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "logs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "risks": {
+      "type": "array",
+      "maxItems": 3,
+      "items": {
+        "type": "string"
+      }
+    },
+    "instructions_for_successor": {
+      "type": "string",
+      "minLength": 15,
+      "description": "Instrução semântica baseada em módulo, função e contrato (sem dependência de número de linha)."
+    }
+  }
+}
