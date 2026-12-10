@@ -204,6 +204,7 @@ O checkpoint segue o schema v2 e TODOS os campos abaixo são obrigatórios — n
 - completed: array de strings com o que foi feito neste turno. Exemplo: ["criei index.html", "criei src/main.js com o loop"].
 - remaining: array de strings com o que ainda falta. Pode ser [] se nada faltar.
 - modified_files: um item por arquivo mudado: {"path": "src/main.js", "action": "create", "from_version": 0, "to_version": 1, "summary": "cria o loop do jogo"}. from_version é a versão atual do arquivo (0 para criar) e to_version = from_version + 1.
+- files: um item por arquivo com o CONTEÚDO COMPLETO: {"path": "index.html", "action": "create", "content": "<!DOCTYPE html>\n<html>...</html>"}. Todo arquivo precisa dos três campos (path, action e content); para delete, content pode ser "". Use exatamente esses nomes — não use filename, code ou contents. O conteúdo mora em files; modified_files só descreve a mudança (sem content).
 - current_state: objeto {"is_runnable": true, "exposed_debug_globals": ["window.__GAME_DEBUG__"], "active_contracts": {...}}.
 - test_result: objeto com o resultado do seu teste; pode ser {} se você ainda não testou (o teste real roda no navegador depois).
 - risks: array com no máximo 3 strings (pode ser []).
@@ -238,24 +239,10 @@ const CHECKPOINT_STATUSES = [
   'failed',
 ];
 /**
- * O prompt e o schema dizem os valores válidos, mas modelos abertos
- * (ex.: Groq gpt-oss) às vezes respondem com sinônimos ("done", "ready").
- * Rejeitar por isso desperdiça um turno inteiro — e 3 respostas inválidas
- * travam a tarefa. Normaliza antes de validar.
+ * O status do modelo é só informativo: o payload salvo é sempre
+ * 'ready_for_validation' (o harness só roda com esse status), então
+ * sinônimos e valores desconhecidos não rejeitam o turno.
  */
-const STATUS_ALIASES: Record<string, string> = {
-  done: 'completed',
-  complete: 'completed',
-  success: 'completed',
-  finished: 'completed',
-  ready: 'ready_for_validation',
-  'ready for validation': 'ready_for_validation',
-  'in progress': 'in_progress',
-  'in-progress': 'in_progress',
-  error: 'failed',
-  fail: 'failed',
-  handoff: 'handoff_limit',
-};
 
 const TURN_JSON_SCHEMA = {
   type: 'object',
@@ -281,6 +268,7 @@ const TURN_JSON_SCHEMA = {
               from_version: { type: 'integer' },
               to_version: { type: 'integer' },
               summary: { type: 'string' },
+              content: { type: 'string' },
             },
             required: ['path', 'action', 'from_version', 'to_version'],
           },
@@ -337,7 +325,7 @@ function validateCheckpoint(
   nextEpoch: number,
   state: StudioProjectState
 ): { ok: true; value: ValidatedCheckpoint } | { ok: false; error: string } {
-  if (!isRecord(raw) || !isRecord(raw.checkpoint) || !Array.isArray(raw.files)) {
+  if (!isRecord(raw) || !isRecord(raw.checkpoint)) {
     return { ok: false, error: 'A resposta não veio no formato {"checkpoint": ..., "files": [...]}.' };
   }
   const cp = raw.checkpoint;
@@ -346,11 +334,8 @@ function validateCheckpoint(
   if (cp.task_id !== task.id) return fail('task_id não confere com a tarefa do turno.');
   if (cp.agent_id !== agentId) return fail('agent_id não confere com o agente do turno.');
   if (cp.lease_epoch !== nextEpoch) return fail('lease_epoch não confere com o turno.');
-  const rawStatus = typeof cp.status === 'string' ? cp.status.trim().toLowerCase() : '';
-  const normalizedStatus = STATUS_ALIASES[rawStatus] ?? rawStatus;
-  if (!CHECKPOINT_STATUSES.includes(normalizedStatus)) {
-    return fail(`status do checkpoint inválido (“${typeof cp.status === 'string' ? cp.status : 'ausente'}” — use ready_for_validation).`);
-  }
+  // status do modelo ignorado: o payload salvo é sempre
+  // 'ready_for_validation' (o harness exige esse valor).
   // Modelos menores às vezes omitem campos frouxos do checkpoint (ex.:
   // approach_strategy vazia) — o mesmo problema que o validatePlan já
   // resolve normalizando em vez de rejeitar. Normaliza o recuperável;
@@ -382,74 +367,119 @@ function validateCheckpoint(
   if (instructionsForSuccessor.length < 15) {
     instructionsForSuccessor = 'Continuar a tarefa seguindo o contrato e os critérios de aceitação.';
   }
-  if (!Array.isArray(cp.modified_files) || cp.modified_files.length === 0) {
-    return fail('modified_files vazio — o turno precisa mudar ao menos um arquivo.');
-  }
-  if (cp.modified_files.length > MAX_MODIFIED_FILES) {
-    return fail(`modified_files com ${cp.modified_files.length} arquivos (máximo ${MAX_MODIFIED_FILES}).`);
-  }
-  const filesByPath = new Map<string, { path: string; action: string; content: string }>();
-  let totalContent = 0;
-  for (const f of raw.files as unknown[]) {
-    if (!isRecord(f) || !isNonEmptyString(f.path, 200) || typeof f.content !== 'string') {
-      return fail('Um arquivo devolvido está sem path ou content.');
+  // Arquivos: o modelo varia o formato (o schema com strict:false não
+  // impõe os campos, e o exemplo de modified_files não tem content — o
+  // modelo confunde as duas listas, usa outros nomes de campo ou omite o
+  // content de delete). Em vez de descartar o turno inteiro por um
+  // arquivo fora do formato, normaliza o recuperável e descarta só as
+  // entradas sem salvação. Só rejeita quando não sobra NENHUM arquivo
+  // válido — isso sim é irrecuperável.
+  const currentByPath = new Map(state.files.map((f) => [f.path, f]));
+  const fileExists = (p: string): boolean => {
+    const c = currentByPath.get(p);
+    return !!c && !c.isDeleted;
+  };
+  const pickPath = (r: Record<string, unknown>): string | null => {
+    for (const k of ['path', 'filename', 'filepath', 'name']) {
+      const v = r[k];
+      if (typeof v === 'string' && v.trim().length > 0 && v.trim().length <= 200) return v.trim();
     }
-    if (!['create', 'update', 'delete'].includes(f.action as string)) {
-      return fail(`Ação inválida no arquivo ${f.path}.`);
+    return null;
+  };
+  const pickContent = (r: Record<string, unknown>): string | null => {
+    for (const k of ['content', 'code', 'contents', 'data', 'text']) {
+      const v = r[k];
+      if (typeof v === 'string' && v.trim().length > 0) return v;
     }
-    if (filesByPath.has(f.path as string)) return fail(`Arquivo duplicado: ${f.path}.`);
-    totalContent += (f.content as string).length;
-    filesByPath.set(f.path as string, {
-      path: f.path as string,
-      action: f.action as 'create' | 'update' | 'delete',
-      content: f.content as string,
-    });
+    return null;
+  };
+  const ACTION_ALIASES: Record<string, 'create' | 'update' | 'delete'> = {
+    create: 'create',
+    new: 'create',
+    add: 'create',
+    update: 'update',
+    edit: 'update',
+    modify: 'update',
+    change: 'update',
+    delete: 'delete',
+    remove: 'delete',
+    del: 'delete',
+  };
+  const normAction = (rawAction: unknown, path: string): 'create' | 'update' | 'delete' => {
+    if (typeof rawAction === 'string') {
+      const a = ACTION_ALIASES[rawAction.trim().toLowerCase()];
+      if (a) return a;
+    }
+    return fileExists(path) ? 'update' : 'create';
+  };
+  // 1. conteúdo: de raw.files (array ou mapa path->conteúdo) e do content
+  // embutido em modified_files (o modelo às vezes põe o código lá).
+  const rawFileEntries: unknown[] = Array.isArray(raw.files)
+    ? raw.files
+    : isRecord(raw.files)
+      ? Object.entries(raw.files).map(([p, c]) => ({ path: p, content: c }))
+      : [];
+  const contentsByPath = new Map<string, string>();
+  for (const e of rawFileEntries) {
+    if (!isRecord(e)) continue;
+    const path = pickPath(e);
+    if (!path || contentsByPath.has(path)) continue;
+    const content = pickContent(e);
+    if (content !== null) contentsByPath.set(path, content);
   }
+  const rawMods: unknown[] = Array.isArray(cp.modified_files) ? cp.modified_files : [];
+  for (const e of rawMods) {
+    if (!isRecord(e)) continue;
+    const path = pickPath(e);
+    if (!path || contentsByPath.has(path)) continue;
+    const content = pickContent(e);
+    if (content !== null) contentsByPath.set(path, content);
+  }
+  // 2. lista canônica: união dos paths de files e modified_files, com a
+  // ação e as versões normalizadas pela existência real do arquivo.
+  type ModDraft = {
+    path: string;
+    action: 'create' | 'update' | 'delete';
+    from_version: number;
+    to_version: number;
+    summary: string;
+  };
+  const canonical = new Map<string, ModDraft>();
+  const upsertMod = (path: string, statedAction: unknown, summary: string): void => {
+    if (canonical.has(path)) return;
+    let action = normAction(statedAction, path);
+    const exists = fileExists(path);
+    if (action === 'create' && exists) action = 'update';
+    if (action === 'update' && !exists) action = 'create';
+    if (action === 'delete' && !exists) return;
+    const from = action === 'create' ? 0 : (currentByPath.get(path)?.currentVersion ?? 0);
+    canonical.set(path, { path, action, from_version: from, to_version: from + 1, summary });
+  };
+  for (const e of rawMods) {
+    if (!isRecord(e)) continue;
+    const path = pickPath(e);
+    if (!path) continue;
+    upsertMod(path, e.action, typeof e.summary === 'string' ? e.summary : '');
+  }
+  for (const path of contentsByPath.keys()) {
+    const entry = rawFileEntries.find((e) => isRecord(e) && pickPath(e) === path);
+    upsertMod(path, isRecord(entry) ? entry.action : undefined, '');
+  }
+  // 3. só ficam entradas com conteúdo (exceto delete) e dentro do teto.
+  const finalMods = [...canonical.values()]
+    .filter((m) => m.action === 'delete' || contentsByPath.has(m.path))
+    .slice(0, MAX_MODIFIED_FILES);
+  if (finalMods.length === 0) {
+    return fail('Nenhum arquivo válido na resposta — todo arquivo precisa de path e content (o conteúdo completo).');
+  }
+  const validatedFiles: ValidatedCheckpoint['files'] = finalMods.map((m) => ({
+    path: m.path,
+    action: m.action,
+    content: m.action === 'delete' ? '' : (contentsByPath.get(m.path) ?? ''),
+  }));
+  const totalContent = validatedFiles.reduce((n, f) => n + f.content.length, 0);
   if (totalContent > MAX_FILE_CONTENT_TOTAL) {
     return fail(`Os arquivos somam ${totalContent} caracteres (máximo ${MAX_FILE_CONTENT_TOTAL}).`);
-  }
-  const currentByPath = new Map(state.files.map((f) => [f.path, f]));
-  const validatedFiles: ValidatedCheckpoint['files'] = [];
-  for (const m of cp.modified_files as unknown[]) {
-    if (!isRecord(m) || !isNonEmptyString(m.path, 200)) return fail('modified_files com entrada inválida.');
-    if (!['create', 'update', 'delete'].includes(m.action as string)) {
-      return fail(`Ação inválida em modified_files (${m.path}).`);
-    }
-    if (!Number.isInteger(m.from_version) || (m.from_version as number) < 0) {
-      return fail(`from_version inválido em ${m.path}.`);
-    }
-    if (!Number.isInteger(m.to_version) || (m.to_version as number) < 1) {
-      return fail(`to_version inválido em ${m.path}.`);
-    }
-    const file = filesByPath.get(m.path as string);
-    if (!file || file.action !== m.action) {
-      return fail(`O arquivo ${m.path} está em modified_files mas não veio com o conteúdo.`);
-    }
-    const current = currentByPath.get(m.path as string);
-    if (m.action === 'create') {
-      if (current && !current.isDeleted) return fail(`O arquivo ${m.path} já existe — use update.`);
-      if (m.from_version !== 0 || m.to_version !== 1) {
-        return fail(`from_version/to_version de criação inválidos em ${m.path}.`);
-      }
-    } else {
-      if (!current || current.isDeleted) {
-        return fail(`O arquivo ${m.path} não existe para ${m.action}.`);
-      }
-      if (m.from_version !== current.currentVersion) {
-        return fail(
-          `from_version de ${m.path} é ${m.from_version}, mas a versão atual é ${current.currentVersion} (o arquivo mudou desde o prompt).`
-        );
-      }
-      if (m.to_version !== (m.from_version as number) + 1) {
-        return fail(`to_version de ${m.path} deve ser from_version + 1.`);
-      }
-    }
-    validatedFiles.push(file as ValidatedCheckpoint['files'][number]);
-  }
-  for (const path of filesByPath.keys()) {
-    if (!(cp.modified_files as unknown[]).some((m) => isRecord(m) && m.path === path)) {
-      return fail(`O arquivo ${path} veio com conteúdo mas não está em modified_files.`);
-    }
   }
   const payload: CheckpointRecord['payload'] = {
     operation_id: opId,
@@ -460,16 +490,13 @@ function validateCheckpoint(
     approach_strategy: approachStrategy,
     completed,
     remaining,
-    modified_files: (cp.modified_files as unknown[]).map((m) => {
-      const r = m as Record<string, unknown>;
-      return {
-        path: r.path as string,
-        action: r.action as 'create' | 'update' | 'delete',
-        from_version: r.from_version as number,
-        to_version: r.to_version as number,
-        summary: typeof r.summary === 'string' ? r.summary : '',
-      };
-    }),
+    modified_files: finalMods.map((m) => ({
+      path: m.path,
+      action: m.action,
+      from_version: m.from_version,
+      to_version: m.to_version,
+      summary: m.summary,
+    })),
     current_state: {
       is_runnable: isRunnable,
       exposed_debug_globals: Array.isArray(currentState.exposed_debug_globals)
@@ -488,9 +515,7 @@ function validateCheckpoint(
       nonce: null,
       project_snapshot_hash: null,
       tested_files: validatedFiles.map((f) => {
-        const entry = (cp.modified_files as unknown[]).find(
-          (m) => isRecord(m) && m.path === f.path
-        ) as { to_version?: number } | undefined;
+        const entry = finalMods.find((m) => m.path === f.path);
         return { path: f.path, version: entry?.to_version ?? 1 };
       }),
       fps_measured: null,
