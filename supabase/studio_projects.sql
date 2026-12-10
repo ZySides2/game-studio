@@ -37,3 +37,9 @@ create policy "studio_projects_update_own" on public.studio_projects
 drop policy if exists "studio_projects_delete_own" on public.studio_projects;
 create policy "studio_projects_delete_own" on public.studio_projects
   for delete to authenticated using (owner_id = (select auth.uid()));
+
+-- Permissão de acesso à tabela para usuários logados (sem isso o Postgres
+-- devolve "permission denied for table studio_projects" antes mesmo do RLS).
+-- As políticas acima continuam valendo: cada um só vê os próprios projetos.
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on table public.studio_projects to authenticated;
