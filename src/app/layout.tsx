@@ -1,23 +1,39 @@
 import type { Metadata } from 'next';
-import { Orbitron, Inter, JetBrains_Mono } from 'next/font/google';
+import localFont from 'next/font/local';
 import { BottomNav } from '@/components/BottomNav';
 import './globals.css';
 
-const display = Orbitron({
-  subsets: ['latin'],
+// Fontes locais (public/fonts): o build não depende mais do Google Fonts.
+// Antes usávamos next/font/google e a Vercel falhou ao baixar as fontes
+// (TypeError no loader: "Cannot read properties of null (reading '1')").
+const display = localFont({
+  src: [
+    { path: '../../public/fonts/orbitron-latin.woff2', weight: '500', style: 'normal' },
+    { path: '../../public/fonts/orbitron-latin.woff2', weight: '700', style: 'normal' },
+    { path: '../../public/fonts/orbitron-latin.woff2', weight: '900', style: 'normal' },
+  ],
   variable: '--font-display',
-  weight: ['500', '700', '900'],
   display: 'swap',
 });
 
-const sans = Inter({
-  subsets: ['latin'],
+const sans = localFont({
+  src: [
+    { path: '../../public/fonts/inter-latin.woff2', weight: '400', style: 'normal' },
+    { path: '../../public/fonts/inter-latin.woff2', weight: '500', style: 'normal' },
+    { path: '../../public/fonts/inter-latin.woff2', weight: '600', style: 'normal' },
+    { path: '../../public/fonts/inter-latin.woff2', weight: '700', style: 'normal' },
+  ],
   variable: '--font-sans',
   display: 'swap',
 });
 
-const mono = JetBrains_Mono({
-  subsets: ['latin'],
+const mono = localFont({
+  src: [
+    { path: '../../public/fonts/jetbrains-mono-latin.woff2', weight: '400', style: 'normal' },
+    { path: '../../public/fonts/jetbrains-mono-latin.woff2', weight: '500', style: 'normal' },
+    { path: '../../public/fonts/jetbrains-mono-latin.woff2', weight: '600', style: 'normal' },
+    { path: '../../public/fonts/jetbrains-mono-latin.woff2', weight: '700', style: 'normal' },
+  ],
   variable: '--font-mono',
   display: 'swap',
 });
