@@ -45,6 +45,18 @@ export const API_PRESETS: ApiPreset[] = [
     modelHint: 'Confira o nome atual em platform.openai.com → Models.',
   },
   {
+    key: 'meta',
+    label: 'Meta (Muse)',
+    providerKind: 'openai_compatible',
+    baseUrl: 'https://api.meta.ai/v1',
+    // API da Meta (Model API): paga por token, sem plano grátis permanente.
+    // muse-ember-1.1 é grátis até 15/12/2026; depois US$ 0,07/1M in.
+    // muse-spark-1.3 (o modelo do Aiden): US$ 1,25 in / 4,25 out por 1M.
+    // muse-wonder-1.0 (o mais forte): US$ 4 in / 20 out por 1M.
+    modelSuggestion: 'muse-spark-1.3',
+    modelHint: 'Pago por token. Ember 1.1 grátis até 15/12. Wonder é o mais forte (US$ 4/20 por 1M).',
+  },
+  {
     key: 'groq',
     label: 'Groq',
     providerKind: 'openai_compatible',
