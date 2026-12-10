@@ -204,7 +204,7 @@ O checkpoint segue o schema v2 e TODOS os campos abaixo são obrigatórios — n
 - completed: array de strings com o que foi feito neste turno. Exemplo: ["criei index.html", "criei src/main.js com o loop"].
 - remaining: array de strings com o que ainda falta. Pode ser [] se nada faltar.
 - modified_files: um item por arquivo mudado: {"path": "src/main.js", "action": "create", "from_version": 0, "to_version": 1, "summary": "cria o loop do jogo"}. from_version é a versão atual do arquivo (0 para criar) e to_version = from_version + 1.
-- files: um item por arquivo com o CONTEÚDO COMPLETO: {"path": "index.html", "action": "create", "content": "<!DOCTYPE html>\n<html>...</html>"}. Todo arquivo precisa dos três campos (path, action e content); para delete, content pode ser "". Use exatamente esses nomes — não use filename, code ou contents. O conteúdo mora em files; modified_files só descreve a mudança (sem content).
+- files: um item por arquivo com o CONTEÚDO COMPLETO: {"path": "index.html", "action": "create", "content": "<!DOCTYPE html>\\n<html>...</html>"}. Dentro de content, as quebras de linha são escritas como \\n (barra + n) no JSON — nunca escreva \\\\n (barra + barra + n), senão o arquivo chega com os caracteres literais e quebra. Todo arquivo precisa dos três campos (path, action e content); para delete, content pode ser "". Use exatamente esses nomes — não use filename, code ou contents. O conteúdo mora em files; modified_files só descreve a mudança (sem content).
 - current_state: objeto {"is_runnable": true, "exposed_debug_globals": ["window.__GAME_DEBUG__"], "active_contracts": {...}}.
 - test_result: objeto com o resultado do seu teste; pode ser {} se você ainda não testou (o teste real roda no navegador depois).
 - risks: array com no máximo 3 strings (pode ser []).
@@ -414,6 +414,26 @@ function validateCheckpoint(
   };
   // 1. conteúdo: de raw.files (array ou mapa path->conteúdo) e do content
   // embutido em modified_files (o modelo às vezes põe o código lá).
+  // Escape duplicado (2026-12-10): o modelo às vezes devolve o conteúdo
+  // como JSON dentro de JSON — cada quebra de linha chega como "\n" literal
+  // (barra + n) em vez de quebra real, e o arquivo salvo quebra com
+  // SyntaxError no harness. Se o conteúdo não tem NENHUMA quebra de linha
+  // real e tem ao menos um "\n" literal, desfaz o escape em uma única
+  // passagem. Uma passagem só: rodar de novo corromperia sequências
+  // legítimas. Ressalva: JS minificado em uma linha só, com "\n" dentro de
+  // strings, seria corrompido — aceitável porque o harness reprova o que
+  // quebrar (ver docs/05).
+  const ESCAPES: Record<string, string> = {
+    n: '\n',
+    t: '\t',
+    r: '\r',
+    '"': '"',
+    '\\': '\\',
+  };
+  const unescapeDoubleEscaped = (s: string): string => {
+    if (s.includes('\n') || !s.includes('\\n')) return s;
+    return s.replace(/\\(n|t|r|"|\\)/g, (_, c: string) => ESCAPES[c] ?? c);
+  };
   const rawFileEntries: unknown[] = Array.isArray(raw.files)
     ? raw.files
     : isRecord(raw.files)
@@ -425,7 +445,7 @@ function validateCheckpoint(
     const path = pickPath(e);
     if (!path || contentsByPath.has(path)) continue;
     const content = pickContent(e);
-    if (content !== null) contentsByPath.set(path, content);
+    if (content !== null) contentsByPath.set(path, unescapeDoubleEscaped(content));
   }
   const rawMods: unknown[] = Array.isArray(cp.modified_files) ? cp.modified_files : [];
   for (const e of rawMods) {
@@ -433,7 +453,7 @@ function validateCheckpoint(
     const path = pickPath(e);
     if (!path || contentsByPath.has(path)) continue;
     const content = pickContent(e);
-    if (content !== null) contentsByPath.set(path, content);
+    if (content !== null) contentsByPath.set(path, unescapeDoubleEscaped(content));
   }
   // 2. lista canônica: união dos paths de files e modified_files, com a
   // ação e as versões normalizadas pela existência real do arquivo.
