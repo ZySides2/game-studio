@@ -1,11 +1,32 @@
 import { ProjectFile } from '@/lib/types';
 
 /**
+ * Critérios de aceitação que pedem um jogo rodando (loop de animação):
+ * o veto de 0 frames só vale para tarefas assim — um esqueleto
+ * ("Project Skeleton") não tem loop por desenho e não deve ser reprovado
+ * por isso. Mesma ideia do veto de input em src/lib/live/harness.ts.
+ * Fonte única da regex: o cliente (GamePreviewSandbox, via StudioDashboard)
+ * e o servidor (decideHarness, espelho para clientes antigos em cache)
+ * usam a mesma.
+ */
+export const LOOP_CRITERIA_RE =
+  /loop|frame|fps|anim|render|move|update|appear|spawn|collid|score|eat|direction|draw|jogável|jogavel|gameplay/i;
+
+/**
  * Empacota os arquivos virtuais do projeto (index.html + ES Modules)
  * em um documento HTML autocontido com Blob URLs + script test-harness.js injetado,
  * permitindo rodar com segurança máxima dentro de <iframe sandbox="allow-scripts">.
+ *
+ * `expectLoop` (padrão true): quando false, 0 frames não veta — o jogo só
+ * precisa carregar sem erros (tarefa de esqueleto/setup). O relatório
+ * registra um AVISO em vez do veto.
  */
-export function buildSandboxedPreviewHtml(files: ProjectFile[], nonce: string): string {
+export function buildSandboxedPreviewHtml(
+  files: ProjectFile[],
+  nonce: string,
+  options?: { expectLoop?: boolean }
+): string {
+  const expectLoop = options?.expectLoop ?? true;
   const activeFiles = files.filter((f) => !f.isDeleted);
   const indexFile = activeFiles.find((f) => f.path === 'index.html');
   const jsModules = activeFiles.filter((f) => f.path.endsWith('.js'));
@@ -23,6 +44,7 @@ export function buildSandboxedPreviewHtml(files: ProjectFile[], nonce: string): 
 <script>
 (function() {
   const NONCE = ${JSON.stringify(nonce)};
+  const EXPECT_LOOP = ${expectLoop ? 'true' : 'false'};
   const runtimeErrors = [];
   let frameCount = 0;
   const startTime = performance.now();
@@ -214,9 +236,12 @@ export function buildSandboxedPreviewHtml(files: ProjectFile[], nonce: string): 
       }
 
       if (frameCount < 15) {
-        logs.push('[HARNESS VETO] Game loop lento ou travado (' + frameCount + ' frames)');
-        sendReport(false, 'game_assertion', logs, extra);
-        return;
+        if (EXPECT_LOOP) {
+          logs.push('[HARNESS VETO] Game loop lento ou travado (' + frameCount + ' frames)');
+          sendReport(false, 'game_assertion', logs, extra);
+          return;
+        }
+        logs.push('[HARNESS AVISO] Sem loop de animação (' + frameCount + ' frames) — a tarefa não pede jogabilidade');
       }
 
       logs.push('[HARNESS OK] Boot limpo, zero erros no console');

@@ -14,6 +14,7 @@
  *   tarefa pedem input (teclado/setas).
  */
 import { selectNextAvailableAgent, type AgentContext } from '@/lib/state-machine/task-state-machine';
+import { LOOP_CRITERIA_RE } from '@/lib/harness/bundler';
 import type { StudioProjectState } from '@/lib/types';
 import type { EquipeTag } from '@/lib/chat/project';
 
@@ -121,6 +122,22 @@ export function decideHarness(
     failureSource = 'game_assertion';
     logs.push(
       `[HARNESS VETO] Input sem resposta: ${input.inputDetail ?? 'nenhuma mudança de estado ou de pixels após as teclas'} (a tarefa pedia input).`
+    );
+  }
+  // Veto de frames (cliente antigo em cache): o cliente veta 0 frames mesmo
+  // quando a tarefa não pede loop (ex.: esqueleto). O servidor ignora esse
+  // veto quando os critérios não pedem jogabilidade — mesma ideia do veto
+  // de input acima. O cliente novo já não veta nesse caso.
+  if (
+    !passed &&
+    failureSource === 'game_assertion' &&
+    logs.some((l) => l.includes('Game loop lento ou travado')) &&
+    !LOOP_CRITERIA_RE.test(task.acceptanceCriteria.join(' '))
+  ) {
+    passed = true;
+    failureSource = 'none';
+    logs.push(
+      '[HARNESS] Veto de frames ignorado: a tarefa não pede loop/jogabilidade.'
     );
   }
 

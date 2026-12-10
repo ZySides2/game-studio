@@ -28,17 +28,22 @@ interface Props {
   /** Quando há turno aguardando validação, o relatório vai para /api/harness. */
   projectId?: string;
   pendingHarness?: PendingHarness | null;
+  /** A tarefa em validação pede um jogo rodando (loop)? Padrão true. */
+  expectLoop?: boolean;
   /** Chamado quando o servidor decide o turno (para recarregar o projeto). */
   onHarnessDone?: () => void;
 }
 
-export function GamePreviewSandbox({ files, epoch, projectId, pendingHarness, onHarnessDone }: Props) {
+export function GamePreviewSandbox({ files, epoch, projectId, pendingHarness, expectLoop, onHarnessDone }: Props) {
   const [runCounter, setRunCounter] = useState(0);
   const [report, setReport] = useState<HarnessReport | null>(null);
   const [sending, setSending] = useState(false);
 
   const nonce = useMemo(() => `nonce_${epoch}_${runCounter}`, [epoch, runCounter]);
-  const srcDoc = useMemo(() => buildSandboxedPreviewHtml(files, nonce), [files, nonce]);
+  const srcDoc = useMemo(
+    () => buildSandboxedPreviewHtml(files, nonce, { expectLoop: expectLoop ?? true }),
+    [files, nonce, expectLoop]
+  );
   const currentNonceRef = useRef(nonce);
   currentNonceRef.current = nonce;
   const pendingRef = useRef(pendingHarness);

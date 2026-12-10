@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { StudioProjectState } from '@/lib/types';
 import { createInitialDemoState } from '@/lib/demo-seed';
 import { GamePreviewSandbox } from '@/components/GamePreviewSandbox';
+import { LOOP_CRITERIA_RE } from '@/lib/harness/bundler';
 import { PedidosChat } from '@/components/PedidosChat';
 import { EquipeChat } from '@/components/EquipeChat';
 import { postAi, isEdgeBackend } from '@/lib/ai-backend';
@@ -60,6 +61,11 @@ export function StudioDashboard({
 
   // Tarefa aguardando o harness: o sandbox testa e o servidor decide.
   const validatingTask = state.tasks.find((t) => t.status === 'validating');
+  // O veto de 0 frames só vale quando a tarefa pede um jogo rodando
+  // (loop): um esqueleto não tem loop por desenho (ver LOOP_CRITERIA_RE).
+  const harnessExpectLoop = validatingTask
+    ? LOOP_CRITERIA_RE.test(validatingTask.acceptanceCriteria.join(' '))
+    : true;
   const pendingHarness = validatingTask
     ? (() => {
         const checkpoint = [...state.checkpoints]
@@ -551,6 +557,7 @@ export function StudioDashboard({
             epoch={state.leaseEpoch}
             projectId={projectId}
             pendingHarness={pendingHarness}
+            expectLoop={harnessExpectLoop}
             onHarnessDone={handleHarnessDone}
           />
         )}
