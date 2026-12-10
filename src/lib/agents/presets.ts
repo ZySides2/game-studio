@@ -49,10 +49,11 @@ export const API_PRESETS: ApiPreset[] = [
     label: 'Groq',
     providerKind: 'openai_compatible',
     baseUrl: 'https://api.groq.com/openai/v1',
-    // Llama 3.3 70B foi para o plano Enterprise; o grátis atual é o
-    // gpt-oss-120b (1.000 req/dia, sem cartão). Verificado em 10/12/2026.
+    // Grátis, sem cartão: só gpt-oss-120b, gpt-oss-20b e qwen3.8-27b
+    // (Llama 3.3/4, Qwen3-32B e Kimi K2 saíram do grátis em ago/2026).
+    // 30 req/min, 1.000 req/dia e 200 mil tokens/dia por modelo.
     modelSuggestion: 'openai/gpt-oss-120b',
-    modelHint: 'Confira o nome atual em console.groq.com → Models.',
+    modelHint: 'Grátis: gpt-oss-120b, gpt-oss-20b ou qwen/qwen3.8-27b — mesma chave, vários agentes.',
   },
   {
     key: 'deepseek',
@@ -73,15 +74,35 @@ export const API_PRESETS: ApiPreset[] = [
     modelHint: 'Grátis: qualquer modelo com :free no final. Veja a lista em openrouter.ai → Models.',
   },
   {
-    key: 'github_models',
-    label: 'GitHub Models',
+    key: 'sambanova',
+    label: 'SambaNova',
     providerKind: 'openai_compatible',
-    baseUrl: 'https://models.github.ai/inference',
-    // Grátis para qualquer conta GitHub: crie um token fino (fine-grained)
-    // com permissão Models: read-only e use-o como chave. Limites de
-    // 50–150 req/dia conforme o modelo. Verificado em 10/12/2026.
-    modelSuggestion: 'openai/gpt-4o',
-    modelHint: 'Token em github.com → Settings → Developer settings → Personal access tokens (Models: read).',
+    baseUrl: 'https://api.sambanova.ai/v1',
+    // Grátis, sem cartão, mas só 20 req/dia no total (200 mil tokens/dia).
+    // DeepSeek-V3.1 é um ótimo programador. Verificado em 10/12/2026.
+    modelSuggestion: 'DeepSeek-V3.1',
+    modelHint: 'Grátis: DeepSeek-V3.1 (código), Meta-Llama-3.3-70B-Instruct ou gpt-oss-120b. Limite: 20 req/dia.',
+  },
+  {
+    key: 'nvidia',
+    label: 'NVIDIA NIM',
+    providerKind: 'openai_compatible',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    // Endpoints grátis de avaliação em build.nvidia.com (sem cartão,
+    // verificação por telefone). Limites variam por modelo e carga.
+    modelSuggestion: 'meta/llama-3.3-70b-instruct',
+    modelHint: 'Grátis (avaliação): meta/llama-3.3-70b-instruct. Chave em build.nvidia.com → Get API Key.',
+  },
+  {
+    key: 'cohere',
+    label: 'Cohere',
+    providerKind: 'openai_compatible',
+    baseUrl: 'https://api.cohere.com/compatibility/v1',
+    // Chave Trial grátis, sem cartão e sem expiração: 1.000 chamadas/mês
+    // no total, 20 req/min. Só para avaliação (não comercial).
+    // north-mini-code é um modelo de código com preço zero.
+    modelSuggestion: 'north-mini-code-1-0',
+    modelHint: 'Grátis (Trial): north-mini-code-1-0 (código) ou command-a-03-2025. Limite: 1.000 chamadas/mês.',
   },
   {
     key: 'mistral',
