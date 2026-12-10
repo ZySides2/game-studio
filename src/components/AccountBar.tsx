@@ -14,12 +14,12 @@ export function AccountBar({ email }: { email: string }) {
   }
 
   return (
-    <div className="flex items-center justify-between gap-3 border-b border-slate-800 bg-slate-950 px-4 py-1.5 text-xs text-slate-400">
+    <div className="flex items-center justify-between gap-3 border-b border-line bg-base px-4 py-1.5 text-xs text-muted">
       <span className="truncate">{email}</span>
       <button
         onClick={signOut}
         disabled={leaving}
-        className="shrink-0 rounded px-2 py-1 font-medium text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+        className="shrink-0 rounded px-2 py-1 font-medium text-ink hover:bg-elevated disabled:opacity-50"
       >
         {leaving ? 'Saindo...' : 'Sair'}
       </button>

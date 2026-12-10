@@ -1,3 +1,66 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+:root {
+  --bg: #07080f;
+  --surface: #0e1020;
+  --surface-elevated: #141733;
+  --line: #1f2447;
+  --ink: #e8ebff;
+  --muted: #8a93c4;
+  --neon-cyan: #22e3ff;
+  --neon-magenta: #ff3df2;
+  --neon-violet: #8b5cf6;
+  --success: #a3ff12;
+  --warn: #ffb020;
+  --danger: #ff4d6d;
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(60rem 30rem at 85% -10%, rgba(139, 92, 246, 0.16), transparent 60%),
+    radial-gradient(50rem 26rem at -10% 0%, rgba(34, 227, 255, 0.1), transparent 55%),
+    radial-gradient(40rem 22rem at 50% 110%, rgba(255, 61, 242, 0.07), transparent 60%);
+  background-attachment: fixed;
+  color: var(--ink);
+}
+
+/* Grade sutil de HUD por cima do fundo, sem pesar a página. */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgba(139, 147, 196, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(139, 147, 196, 0.05) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: radial-gradient(ellipse 90% 70% at 50% 0%, black 30%, transparent 100%);
+}
+
+::selection {
+  background: rgba(34, 227, 255, 0.35);
+  color: #fff;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #1f2447 transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

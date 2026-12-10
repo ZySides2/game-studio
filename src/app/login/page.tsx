@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import { Gamepad2 } from 'lucide-react';
 import { createSupabaseBrowserClient } from '@/lib/supabase/client';
 
 function friendlyError(message: string): string {
@@ -61,13 +62,19 @@ export default function LoginPage() {
 
   return (
     <main className="mx-auto flex min-h-screen max-w-sm flex-col justify-center gap-6 px-5 py-10">
-      <header>
-        <h1 className="text-2xl font-bold text-slate-100">Entrar no estúdio</h1>
-        <p className="mt-1 text-sm text-slate-400">Use o e-mail e a senha cadastrados no Supabase.</p>
+      <header className="flex flex-col items-center text-center">
+        <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-neon-cyan to-neon-violet shadow-glow-violet">
+          <Gamepad2 className="h-7 w-7 text-base" />
+        </div>
+        <p className="mt-4 font-display text-sm font-bold tracking-[0.3em] text-neon-cyan">
+          MULTI-IA GAME STUDIO
+        </p>
+        <h1 className="mt-2 font-display text-2xl font-bold">Entrar no estúdio</h1>
+        <p className="mt-1 text-sm text-muted">Use o e-mail e a senha cadastrados no Supabase.</p>
       </header>
 
       {noPermission && (
-        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-200">
+        <div className="rounded-lg border border-warn/40 bg-warn/10 p-3 text-sm text-warn">
           Esse e-mail não tem permissão para usar este estúdio.{' '}
           <button onClick={signOutAndRetry} className="font-semibold underline">
             Sair e tentar outro
@@ -75,8 +82,11 @@ export default function LoginPage() {
         </div>
       )}
 
-      <form onSubmit={signIn} className="flex flex-col gap-3">
-        <label htmlFor="email" className="text-sm font-medium text-slate-300">
+      <form
+        onSubmit={signIn}
+        className="flex flex-col gap-3 rounded-2xl border border-line bg-surface/80 p-5 shadow-glow"
+      >
+        <label htmlFor="email" className="text-sm font-medium text-ink">
           E-mail
         </label>
         <input
@@ -87,10 +97,10 @@ export default function LoginPage() {
           required
           value={email}
           onChange={(ev) => setEmail(ev.target.value)}
-          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-3 text-base text-slate-100 outline-none focus:border-sky-400"
+          className="rounded-lg border border-line bg-base px-3 py-3 text-base text-ink outline-none focus:border-neon-cyan"
         />
 
-        <label htmlFor="password" className="mt-1 text-sm font-medium text-slate-300">
+        <label htmlFor="password" className="mt-1 text-sm font-medium text-ink">
           Senha
         </label>
         <div className="flex gap-2">
@@ -101,12 +111,12 @@ export default function LoginPage() {
             required
             value={password}
             onChange={(ev) => setPassword(ev.target.value)}
-            className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-3 text-base text-slate-100 outline-none focus:border-sky-400"
+            className="min-w-0 flex-1 rounded-lg border border-line bg-base px-3 py-3 text-base text-ink outline-none focus:border-neon-cyan"
           />
           <button
             type="button"
             onClick={() => setShowPassword((v) => !v)}
-            className="shrink-0 rounded-lg border border-slate-700 px-3 text-sm text-slate-300"
+            className="shrink-0 rounded-lg border border-line px-3 text-sm text-muted hover:text-ink"
           >
             {showPassword ? 'Ocultar' : 'Mostrar'}
           </button>
@@ -115,13 +125,13 @@ export default function LoginPage() {
         <button
           type="submit"
           disabled={busy || !email || !password}
-          className="mt-2 rounded-lg bg-sky-500 px-4 py-3 text-base font-semibold text-slate-950 active:scale-[0.98] disabled:opacity-50"
+          className="mt-2 rounded-lg bg-gradient-to-r from-neon-cyan to-neon-violet px-4 py-3 text-base font-bold text-base active:scale-[0.98] disabled:opacity-50"
         >
           {busy ? 'Entrando...' : 'Entrar'}
         </button>
       </form>
 
-      {error && <p className="text-sm text-rose-300">{error}</p>}
+      {error && <p className="text-sm text-danger">{error}</p>}
     </main>
   );
 }
