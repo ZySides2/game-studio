@@ -126,11 +126,11 @@ export async function invokeProviderAdapter(input: ProviderTurnInput): Promise<P
 
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       input.modelName
-    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    )}:generateContent`;
 
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: input.systemPrompt }] },
         contents: [{ role: 'user', parts: [{ text: input.userPrompt }] }],

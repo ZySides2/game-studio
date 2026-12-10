@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { StudioProjectState } from '@/lib/types';
+import { guardApi } from '@/lib/auth/server';
 
 /**
  * Rota de Rollback Compensatório (1 clique).
@@ -7,6 +8,9 @@ import { StudioProjectState } from '@/lib/types';
  * e incrementa lease_epoch para invalidar respostas atrasadas.
  */
 export async function POST(req: NextRequest) {
+  const denied = await guardApi();
+  if (denied) return denied;
+
   try {
     const { state } = (await req.json()) as { state: StudioProjectState };
     if (!state || state.checkpoints.length <= 1) {

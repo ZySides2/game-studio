@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { StudioProjectState } from '@/lib/types';
+import { guardApi } from '@/lib/auth/server';
 import { selectNextAvailableAgent, AgentContext } from '@/lib/state-machine/task-state-machine';
 import { invokeProviderAdapter, ProviderRateLimitError } from '@/lib/providers/adapters';
 
@@ -11,6 +12,9 @@ import { invokeProviderAdapter, ProviderRateLimitError } from '@/lib/providers/a
  *   para validar toda a arquitetura no navegador/celular.
  */
 export async function POST(req: NextRequest) {
+  const denied = await guardApi();
+  if (denied) return denied;
+
   try {
     const body = await req.json();
     const state: StudioProjectState = body.state;
