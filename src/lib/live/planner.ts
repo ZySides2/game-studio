@@ -246,6 +246,7 @@ export interface PlannerFlowResult {
   tasks?: ProjectTask[];
   summary?: string;
   agentName?: string;
+  agentId?: string | null;
   error?: string;
   status?: number;
 }
@@ -484,5 +485,5 @@ export async function runPlannerFlow(
   } catch (error) {
     console.error('[pedidos] falha ao gravar resumo do plano:', error instanceof Error ? error.message : error);
   }
-  return { ok: true, tasks, summary, agentName };
+  return { ok: true, tasks, summary, agentName, agentId };
 }

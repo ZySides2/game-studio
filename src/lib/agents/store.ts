@@ -261,7 +261,7 @@ export function computeCostUsd(
   return Number(cost.toFixed(6));
 }
 
-export type UsageKind = 'papo' | 'pedido' | 'equipe' | 'planejador' | 'turno' | 'teste';
+export type UsageKind = 'papo' | 'pedido' | 'equipe' | 'planejador' | 'turno' | 'teste' | 'revisao';
 
 export interface RecordUsageInput {
   ownerId: string;

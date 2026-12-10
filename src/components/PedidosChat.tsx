@@ -6,14 +6,19 @@ interface Props {
   projectId: string;
   /** Bumps quando o turno/planejador muda o estado, para recarregar. */
   refreshKey?: number;
+  /** Chamado quando um plano foi criado: a página recarrega tarefas/agentes. */
+  onPlanDone?: () => void;
+  /** Avisa a página que algo está trabalhando (mostra no cabeçalho). */
+  onWorkingChange?: (note: string | null) => void;
 }
 
-export function PedidosChat({ projectId, refreshKey }: Props) {
+export function PedidosChat({ projectId, refreshKey, onPlanDone, onWorkingChange }: Props) {
   const [messages, setMessages] = useState<ProjectMessageRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -52,6 +57,7 @@ export function PedidosChat({ projectId, refreshKey }: Props) {
     setSending(true);
     setSendError(null);
     setDraft('');
+    onWorkingChange?.('Planejando…');
     // Mensagem otimista da usuária enquanto o planejador trabalha.
     const optimistic: ProjectMessageRow = {
       id: `local-${Date.now()}`,
@@ -79,10 +85,31 @@ export function PedidosChat({ projectId, refreshKey }: Props) {
       const reload = await fetch(`/api/pedidos?projectId=${encodeURIComponent(projectId)}`);
       const reloaded = await reload.json().catch(() => ({}));
       if (reload.ok) setMessages((reloaded.messages ?? []) as ProjectMessageRow[]);
+      // O plano existe no servidor: atualiza tarefas e agentes da página.
+      onPlanDone?.();
+      // Rodada de revisão: outra IA questiona o plano e posta na Equipe.
+      setReviewing(true);
+      onWorkingChange?.('Outra IA revisando o plano…');
+      try {
+        await fetch('/api/review', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            projectId,
+            plannerAgentId: (data as { agentId?: string | null }).agentId ?? null,
+          }),
+          signal: AbortSignal.timeout(7000),
+        });
+      } catch {
+        /* a revisão é um extra; o plano continua valendo */
+      } finally {
+        setReviewing(false);
+      }
     } catch {
       setSendError('Sem conexão. Tente de novo.');
     } finally {
       setSending(false);
+      onWorkingChange?.(null);
     }
   }
 
@@ -135,10 +162,16 @@ export function PedidosChat({ projectId, refreshKey }: Props) {
         <div ref={bottomRef} />
       </div>
 
-      {sending && (
+      {sending && !reviewing && (
         <p className="flex items-center gap-1.5 py-2 text-xs text-muted">
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
           Planejador criando as tarefas…
+        </p>
+      )}
+      {reviewing && (
+        <p className="flex items-center gap-1.5 py-2 text-xs text-muted">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          Outra IA revisando o plano…
         </p>
       )}
       {sendError && (

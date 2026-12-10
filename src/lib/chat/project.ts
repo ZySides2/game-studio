@@ -17,7 +17,8 @@ export type EquipeTag =
   | 'teste_falhou'
   | 'concluida'
   | 'planejamento'
-  | 'estrategia';
+  | 'estrategia'
+  | 'revisao';
 
 export interface ProjectMessageRow {
   id: string;

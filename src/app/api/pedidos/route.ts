@@ -106,5 +106,6 @@ export async function POST(req: NextRequest) {
     tasks: planned.tasks,
     summary: planned.summary,
     agentName: planned.agentName,
+    agentId: planned.agentId ?? null,
   });
 }

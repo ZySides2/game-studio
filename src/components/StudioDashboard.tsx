@@ -7,7 +7,6 @@ import { createInitialDemoState } from '@/lib/demo-seed';
 import { GamePreviewSandbox } from '@/components/GamePreviewSandbox';
 import { PedidosChat } from '@/components/PedidosChat';
 import { EquipeChat } from '@/components/EquipeChat';
-import { agentColor } from '@/lib/agents/colors';
 import {
   Play,
   AlertOctagon,
@@ -15,7 +14,6 @@ import {
   Undo2,
   RotateCcw,
   ArrowLeft,
-  Cpu,
   FileCode2,
   ListChecks,
   Gamepad2,
@@ -48,6 +46,9 @@ export function StudioDashboard({
   const [selectedFilePath, setSelectedFilePath] = useState<string>('src/main.js');
   const [loading, setLoading] = useState(false);
   const [chatRefresh, setChatRefresh] = useState(0);
+  // Texto de trabalho em andamento (planejando, revisando, turno): aparece
+  // no cabeçalho para a usuária ver que algo está acontecendo de verdade.
+  const [workingNote, setWorkingNote] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(
     projectId
       ? runtimeMode === 'live'
@@ -86,6 +87,7 @@ export function StudioDashboard({
 
   async function triggerTurn(action: 'run_next_turn' | 'simulate_429' | 'simulate_85_handoff') {
     setLoading(true);
+    setWorkingNote('Executando turno…');
     try {
       const res = await fetch('/api/turn', {
         method: 'POST',
@@ -114,10 +116,18 @@ export function StudioDashboard({
       }
     } finally {
       setLoading(false);
+      setWorkingNote(null);
     }
   }
 
   async function handleHarnessDone() {
+    await reloadFromServer();
+    setChatRefresh((k) => k + 1);
+  }
+
+  // Um plano foi criado: recarrega tarefas e agentes da página para a
+  // usuária ver o resultado sem precisar recarregar na mão.
+  async function handlePlanDone() {
     await reloadFromServer();
     setChatRefresh((k) => k + 1);
   }
@@ -206,21 +216,24 @@ export function StudioDashboard({
           <div className="flex flex-wrap items-center gap-2">
             <div
               className="flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1 text-xs"
-              title="Agente trabalhando agora"
+              title="Quem está trabalhando neste jogo agora"
             >
               <span
-                className={`h-2 w-2 rounded-full ${activeAgent ? 'animate-pulse bg-success' : 'bg-muted'}`}
+                className={`h-2 w-2 rounded-full ${workingNote || activeAgent ? 'animate-pulse bg-success' : 'bg-muted'}`}
               />
               <span className="text-muted">
-                {activeAgent ? activeAgent.displayName : 'Ninguém trabalhando agora'}
+                {workingNote ?? (activeAgent ? activeAgent.displayName : 'Ninguém trabalhando agora')}
               </span>
             </div>
-            <div className="flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-xs">
+            <div
+              className="flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-xs"
+              title="Custo total das APIs neste projeto, em dólares. APIs gratuitas não somam nada."
+            >
               <DollarSign className="h-3.5 w-3.5 text-success" />
               <span className="font-mono font-semibold text-success">
                 ${state.totalCostUsd.toFixed(4)}
               </span>
-              <span className="text-muted">sessão</span>
+              <span className="text-muted">do projeto</span>
             </div>
             {!projectId && (
               <button
@@ -242,59 +255,6 @@ export function StudioDashboard({
             {banner}
           </div>
         )}
-
-        {/* Faixa de Agentes (Expediente e Orçamento em Tempo Real) */}
-        <section className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-          {state.agents.map((agent) => {
-            const pct = Math.min(100, Math.round((agent.tokensUsed / agent.dailyLimit) * 100));
-            const statusColor =
-              agent.status === 'available'
-                ? 'border-success/40 bg-success/10 text-success'
-                : agent.status === 'warning_85'
-                  ? 'border-warn/40 bg-warn/10 text-warn'
-                  : 'border-danger/40 bg-danger/10 text-danger';
-
-            return (
-              <div key={agent.id} className="rounded-2xl border border-line bg-surface/80 p-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className="h-2.5 w-2.5 shrink-0 rounded-full"
-                      style={{ backgroundColor: agentColor(agent.provider, agent.displayName) }}
-                    />
-                    <Cpu className="h-4 w-4 text-muted" />
-                    <span className="text-xs font-semibold">{agent.displayName}</span>
-                  </div>
-                  <span
-                    className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${statusColor}`}
-                  >
-                    {agent.status}
-                  </span>
-                </div>
-
-                <div className="mt-2">
-                  <div className="mb-1 flex justify-between text-[11px] text-muted">
-                    <span>
-                      {agent.tokensUsed.toLocaleString()} / {agent.dailyLimit.toLocaleString()}{' '}
-                      tokens
-                    </span>
-                    <span>{pct}%</span>
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-elevated">
-                    <div
-                      className={`h-full rounded-full transition-all ${
-                        pct >= 85
-                          ? 'bg-warn'
-                          : 'bg-gradient-to-r from-neon-cyan to-neon-violet'
-                      }`}
-                      style={{ width: `${pct}%` }}
-                    />
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </section>
 
         {/* Controles Principais de Turno, Simulação 429 e Rollback */}
         {hasTasks ? (
@@ -395,7 +355,12 @@ export function StudioDashboard({
         {activeTab === 'pedidos' && (
           <section className="rounded-2xl border border-line bg-surface/80 p-4">
             {projectId ? (
-              <PedidosChat projectId={projectId} refreshKey={chatRefresh} />
+              <PedidosChat
+                projectId={projectId}
+                refreshKey={chatRefresh}
+                onPlanDone={() => void handlePlanDone()}
+                onWorkingChange={setWorkingNote}
+              />
             ) : (
               <p className="text-sm text-muted">
                 Os pedidos só existem em projetos salvos. Crie o jogo pela biblioteca.
