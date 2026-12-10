@@ -21,6 +21,7 @@ Atualizado em 10/12/2026 (Fases 1, 2, 3 e 4 do briefing v2 concluídas).
 ## Supabase
 - Projeto criado (plano gratuito). Executados sem erro: `supabase/schema_v2.sql`, `supabase/rpcs_v2.sql` e `supabase/studio_projects.sql` (este último confirmado funcionando em 10/12/2026, depois de somar os GRANTs para `authenticated` — sem eles, o login funcionava mas a lista de projetos devolvia “permission denied for table studio_projects”).
 - **Rodada pela usuária em 10/12/2026:** `supabase/migrations/002_v2.sql` (coluna `cover_data_url` + tabelas `ai_agents`, `usage_events`, `chat_messages`, com RLS e GRANTs). O site confirmou “Rodando perfeitamente”.
+- **Aplicada em 10/12/2026 (via Management API):** `supabase/migrations/004_project_assets.sql` — bucket privado `game-assets` (10 MB/arquivo) + tabela `project_assets` + políticas em `storage.objects` (só o dono, só na pasta do próprio projeto). A Management API não tem endpoint de buckets: o bucket foi criado por SQL (`insert into storage.buckets`).
 - Autenticação: e-mail + senha. Usuário criado **manualmente** no painel (Authentication → Users). O link/código por e-mail não é viável: desde 3/6/2026 projetos gratuitos novos não podem editar os templates de e-mail sem SMTP próprio, e o padrão manda só link (que quebra em navegadores embutidos do celular).
 - Recomendado: desligar novos cadastros no painel.
 - Chaves novas do Supabase: publishable (`sb_publishable_...`) e secret; as antigas anon/service_role não existem em projetos novos.
@@ -30,6 +31,10 @@ Atualizado em 10/12/2026 (Fases 1, 2, 3 e 4 do briefing v2 concluídas).
 - O laço turno → harness → próximo turno é **client-side** (`StudioDashboard.tsx`): não há infra nova, cron, fila ou webhook. A página precisa ficar aberta — o teste do jogo roda no navegador dela.
 - Única superfície nova: `POST /api/equipe` (mensagem de sistema na Equipe, só para a pausa dos 8 turnos) + o flag `auto: true` no corpo do turno (edge e Vercel) até `runLiveTurn`.
 - O deploy segue o push normal na Vercel + redeploy da função `turno` quando algo em `supabase/functions/_shared/` muda (a função importa `_shared/turn.ts` e `_shared/chat-project.ts`).
+
+## Assets e download do jogo (10/12/2026)
+- Bucket `game-assets` (privado) + tabela `project_assets`. Upload direto do navegador para o Storage (não passa pela Vercel); o Preview resolve `assets/...` para URLs assinadas de 1 h; o turno recebe a lista de assets no prompt; o zip do jogo é gerado no navegador com JSZip (dependência nova, ~14 KB gz).
+- Função `turno` redeployada (v10) por causa da mudança em `supabase/functions/_shared/`.
 
 ## Provedores (estado em 10/12/2026)
 - **Groq** (grátis, sem cartão): `openai/gpt-oss-120b` validado com OK em 10/12/2026 — primeiro agente funcionando. Grátis hoje: só `gpt-oss-120b`, `gpt-oss-20b` e `qwen/qwen3.8-27b` (Llama 3.3/4, Qwen3-32B e Kimi K2 saíram do grátis em ago/2026). Limite: 30 req/min, 1.000 req/dia e 200 mil tokens/dia por modelo.

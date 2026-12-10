@@ -150,3 +150,11 @@ supabase functions list
   (Deno→Node e Node→Deno) com chave de teste descartável.
 - Deploy das funções **não** verificado (falta o token de acesso ao
   Supabase) — é o próximo passo, fora deste repositório.
+
+## Atualização — assets no prompt do turno (10/12/2026)
+
+- `turno` redeployada (v10): `_shared/turn.ts` agora recebe a lista de
+  assets do projeto (`supabase/functions/_shared/assets.ts`, espelho de
+  leitura de `src/lib/assets/`) e inclui a seção “Assets disponíveis” +
+  a regra de uso no prompt. A rota Vercel (`POST /api/turn`) faz o mesmo
+  via `src/lib/assets/store.ts` (o `LiveContext` ganhou `projectId`).
