@@ -200,8 +200,11 @@ async function callAnthropic(agent: AgentConfig, input: InvokeInput): Promise<In
   if (!res.ok) {
     const body = await readBodyText(res);
     let errType = '';
+    let errMessage = '';
     try {
-      errType = (JSON.parse(body).error?.type as string) ?? '';
+      const parsed = JSON.parse(body).error ?? {};
+      errType = (parsed.type as string) ?? '';
+      errMessage = (parsed.message as string) ?? '';
     } catch {
       /* corpo não é JSON; usa o status */
     }
@@ -212,6 +215,11 @@ async function callAnthropic(agent: AgentConfig, input: InvokeInput): Promise<In
       throw new ModelNotFoundError(
         `Modelo "${agent.modelName}" não encontrado na Anthropic.`
       );
+    }
+    // Saldo zerado volta como HTTP 400 ("credit balance is too low") e não
+    // é problema de modelo nem de chave: mapeia para sem-créditos (402).
+    if (/credit balance is too low/i.test(errMessage)) {
+      throw new ProviderError(`Anthropic devolveu HTTP ${res.status}. ${body}`, 402);
     }
     throw new ProviderError(`Anthropic devolveu HTTP ${res.status}. ${body}`, res.status);
   }
