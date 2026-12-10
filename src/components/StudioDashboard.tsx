@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { StudioProjectState } from '@/lib/types';
 import { createInitialDemoState } from '@/lib/demo-seed';
 import { GamePreviewSandbox } from '@/components/GamePreviewSandbox';
+import { agentColor } from '@/lib/agents/colors';
 import {
   Play,
   AlertOctagon,
@@ -15,12 +16,14 @@ import {
   Cpu,
   FileCode2,
   ListChecks,
-  History,
   Gamepad2,
   DollarSign,
+  MessagesSquare,
+  Users,
+  Sparkles,
 } from 'lucide-react';
 
-type MobileTab = 'preview' | 'tasks' | 'files' | 'checkpoints';
+type MobileTab = 'preview' | 'pedidos' | 'equipe' | 'tasks' | 'files';
 
 interface StudioDashboardProps {
   /** Quando existe, o projeto está salvo no Supabase e o servidor guarda o estado. */
@@ -106,43 +109,80 @@ export function StudioDashboard({ projectId, initialState }: StudioDashboardProp
   const visibleFiles = state.files.filter((f) => !f.isDeleted);
   const currentFile = visibleFiles.find((f) => f.path === selectedFilePath) ?? visibleFiles[0];
 
+  const activeAgent =
+    state.agents.find((a) => a.id === state.activeAgentId) ??
+    state.agents.find(
+      (a) =>
+        state.tasks.find((t) => t.status === 'in_progress')?.assignedAgentId === a.id
+    ) ??
+    null;
+
+  const hasTasks = state.tasks.length > 0;
+  const doneTasks = state.tasks.filter((t) => t.status === 'completed').length;
+
+  const tabButton = (tab: MobileTab, label: string, icon: React.ReactNode, extra?: string) => (
+    <button
+      onClick={() => setActiveTab(tab)}
+      className={`flex flex-col items-center justify-center gap-0.5 rounded-lg py-2 font-medium sm:flex-row sm:gap-1.5 ${
+        activeTab === tab ? 'bg-elevated text-neon-cyan' : 'text-muted'
+      }`}
+    >
+      {icon}
+      <span>
+        {label} {extra}
+      </span>
+    </button>
+  );
+
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 pb-20">
+    <div className="min-h-screen bg-base pb-28 text-ink">
       {/* Cabeçalho compacto Mobile-First */}
-      <header className="sticky top-0 z-20 border-b border-slate-800 bg-slate-950/95 px-4 py-3 backdrop-blur">
+      <header className="sticky top-0 z-20 border-b border-line bg-base/95 px-4 py-3 backdrop-blur">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2">
           <div>
             <div className="flex items-center gap-2">
               {projectId && (
                 <Link
                   href="/"
-                  title="Voltar aos projetos"
-                  className="rounded-lg border border-slate-800 bg-slate-900 p-1.5 text-slate-300 hover:bg-slate-800"
+                  title="Voltar aos jogos"
+                  className="rounded-lg border border-line bg-surface p-1.5 text-muted hover:bg-elevated"
                 >
                   <ArrowLeft className="h-4 w-4" />
                 </Link>
               )}
-              <Gamepad2 className="h-5 w-5 text-sky-400" />
-              <h1 className="text-base font-bold tracking-tight">{state.name}</h1>
-              <span className="rounded-full bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-sky-300">
+              <Gamepad2 className="h-5 w-5 text-neon-cyan" />
+              <h1 className="font-display text-base font-bold tracking-wide">{state.name}</h1>
+              <span className="rounded-full bg-elevated px-2 py-0.5 font-mono text-[11px] text-neon-cyan">
                 epoch #{state.leaseEpoch}
               </span>
             </div>
-            <p className="text-xs text-slate-400 line-clamp-1">{state.promptOriginal}</p>
+            <p className="line-clamp-1 text-xs text-muted">{state.promptOriginal}</p>
           </div>
 
-          <div className="flex items-center gap-3">
-            <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs">
-              <DollarSign className="h-3.5 w-3.5 text-emerald-400" />
-              <span className="font-mono font-semibold text-emerald-300">
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              className="flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1 text-xs"
+              title="Agente trabalhando agora"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${activeAgent ? 'animate-pulse bg-success' : 'bg-muted'}`}
+              />
+              <span className="text-muted">
+                {activeAgent ? activeAgent.displayName : 'Ninguém trabalhando agora'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-xs">
+              <DollarSign className="h-3.5 w-3.5 text-success" />
+              <span className="font-mono font-semibold text-success">
                 ${state.totalCostUsd.toFixed(4)}
               </span>
+              <span className="text-muted">sessão</span>
             </div>
             {!projectId && (
               <button
                 onClick={handleResetDemo}
                 title="Reiniciar Demo"
-                className="rounded-lg border border-slate-800 bg-slate-900 p-2 text-slate-300 hover:bg-slate-800"
+                className="rounded-lg border border-line bg-surface p-2 text-muted hover:bg-elevated"
               >
                 <RotateCcw className="h-4 w-4" />
               </button>
@@ -154,7 +194,7 @@ export function StudioDashboard({ projectId, initialState }: StudioDashboardProp
       <main className="mx-auto max-w-6xl space-y-4 px-4 pt-4">
         {/* Banner de status */}
         {banner && (
-          <div className="rounded-xl border border-sky-900/60 bg-sky-950/40 px-3.5 py-2.5 text-xs text-sky-200">
+          <div className="rounded-xl border border-neon-cyan/30 bg-neon-cyan/5 px-3.5 py-2.5 text-xs text-ink">
             {banner}
           </div>
         )}
@@ -165,37 +205,43 @@ export function StudioDashboard({ projectId, initialState }: StudioDashboardProp
             const pct = Math.min(100, Math.round((agent.tokensUsed / agent.dailyLimit) * 100));
             const statusColor =
               agent.status === 'available'
-                ? 'text-emerald-400 border-emerald-900/60 bg-emerald-950/30'
+                ? 'border-success/40 bg-success/10 text-success'
                 : agent.status === 'warning_85'
-                  ? 'text-amber-400 border-amber-900/60 bg-amber-950/30'
-                  : 'text-rose-400 border-rose-900/60 bg-rose-950/30';
+                  ? 'border-warn/40 bg-warn/10 text-warn'
+                  : 'border-danger/40 bg-danger/10 text-danger';
 
             return (
-              <div
-                key={agent.id}
-                className="rounded-xl border border-slate-800 bg-slate-900/70 p-3"
-              >
+              <div key={agent.id} className="rounded-2xl border border-line bg-surface/80 p-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
-                    <Cpu className="h-4 w-4 text-slate-400" />
+                    <span
+                      className="h-2.5 w-2.5 shrink-0 rounded-full"
+                      style={{ backgroundColor: agentColor(agent.provider, agent.displayName) }}
+                    />
+                    <Cpu className="h-4 w-4 text-muted" />
                     <span className="text-xs font-semibold">{agent.displayName}</span>
                   </div>
-                  <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${statusColor}`}>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${statusColor}`}
+                  >
                     {agent.status}
                   </span>
                 </div>
 
                 <div className="mt-2">
-                  <div className="mb-1 flex justify-between text-[11px] text-slate-400">
+                  <div className="mb-1 flex justify-between text-[11px] text-muted">
                     <span>
-                      {agent.tokensUsed.toLocaleString()} / {agent.dailyLimit.toLocaleString()} tokens
+                      {agent.tokensUsed.toLocaleString()} / {agent.dailyLimit.toLocaleString()}{' '}
+                      tokens
                     </span>
                     <span>{pct}%</span>
                   </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-elevated">
                     <div
-                      className={`h-full transition-all ${
-                        pct >= 85 ? 'bg-amber-400' : 'bg-sky-400'
+                      className={`h-full rounded-full transition-all ${
+                        pct >= 85
+                          ? 'bg-warn'
+                          : 'bg-gradient-to-r from-neon-cyan to-neon-violet'
                       }`}
                       style={{ width: `${pct}%` }}
                     />
@@ -207,82 +253,69 @@ export function StudioDashboard({ projectId, initialState }: StudioDashboardProp
         </section>
 
         {/* Controles Principais de Turno, Simulação 429 e Rollback */}
-        <section className="flex flex-wrap gap-2">
-          <button
-            disabled={loading || state.status === 'completed'}
-            onClick={() => triggerTurn('run_next_turn')}
-            className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-40 sm:flex-none"
-          >
-            <Play className="h-4 w-4" />
-            Executar Próximo Turno
-          </button>
+        {hasTasks ? (
+          <section className="flex flex-wrap gap-2">
+            <button
+              disabled={loading || state.status === 'completed'}
+              onClick={() => triggerTurn('run_next_turn')}
+              className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-neon-cyan to-neon-violet px-4 py-2.5 text-xs font-bold text-base hover:opacity-90 disabled:opacity-40 sm:flex-none"
+            >
+              <Play className="h-4 w-4" />
+              Executar Próximo Turno
+            </button>
 
-          <button
-            disabled={loading || state.status === 'completed'}
-            onClick={() => triggerTurn('simulate_429')}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-rose-800/70 bg-rose-950/50 px-3 py-2.5 text-xs font-semibold text-rose-200 hover:bg-rose-900/50 disabled:opacity-40"
-          >
-            <AlertOctagon className="h-4 w-4 text-rose-400" />
-            Simular Erro 429
-          </button>
+            <button
+              disabled={loading || state.status === 'completed'}
+              onClick={() => triggerTurn('simulate_429')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-danger/50 bg-danger/10 px-3 py-2.5 text-xs font-semibold text-danger hover:bg-danger/20 disabled:opacity-40"
+            >
+              <AlertOctagon className="h-4 w-4" />
+              Simular Erro 429
+            </button>
 
-          <button
-            disabled={loading || state.status === 'completed'}
-            onClick={() => triggerTurn('simulate_85_handoff')}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-800/70 bg-amber-950/50 px-3 py-2.5 text-xs font-semibold text-amber-200 hover:bg-amber-900/50 disabled:opacity-40"
-          >
-            <BatteryWarning className="h-4 w-4 text-amber-400" />
-            Passagem 85%
-          </button>
+            <button
+              disabled={loading || state.status === 'completed'}
+              onClick={() => triggerTurn('simulate_85_handoff')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-warn/50 bg-warn/10 px-3 py-2.5 text-xs font-semibold text-warn hover:bg-warn/20 disabled:opacity-40"
+            >
+              <BatteryWarning className="h-4 w-4" />
+              Passagem 85%
+            </button>
 
-          <button
-            disabled={loading || state.checkpoints.length <= 1}
-            onClick={handleRollback}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2.5 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40"
-          >
-            <Undo2 className="h-4 w-4 text-slate-400" />
-            Desfazer Turno
-          </button>
-        </section>
+            <button
+              disabled={loading || state.checkpoints.length <= 1}
+              onClick={handleRollback}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-surface px-3 py-2.5 text-xs font-semibold text-ink hover:bg-elevated disabled:opacity-40"
+            >
+              <Undo2 className="h-4 w-4 text-muted" />
+              Desfazer Turno
+            </button>
+          </section>
+        ) : (
+          <section className="rounded-2xl border border-dashed border-line bg-surface/60 p-4 text-sm text-muted">
+            <span className="font-semibold text-ink">Nenhuma tarefa ainda.</span> Este jogo foi
+            criado só com o pedido. O planejador chega na Fase 4 e transforma o pedido em
+            tarefas para as IAs construírem.
+          </section>
+        )}
 
         {/* Navegação em Abas (Otimizada para toque no celular) */}
-        <nav className="grid grid-cols-4 gap-1 rounded-xl border border-slate-800 bg-slate-900 p-1 text-xs">
-          <button
-            onClick={() => setActiveTab('preview')}
-            className={`flex items-center justify-center gap-1.5 rounded-lg py-2 font-medium ${
-              activeTab === 'preview' ? 'bg-slate-800 text-sky-300' : 'text-slate-400'
-            }`}
-          >
-            <Gamepad2 className="h-3.5 w-3.5" />
-            Preview
-          </button>
-          <button
-            onClick={() => setActiveTab('tasks')}
-            className={`flex items-center justify-center gap-1.5 rounded-lg py-2 font-medium ${
-              activeTab === 'tasks' ? 'bg-slate-800 text-sky-300' : 'text-slate-400'
-            }`}
-          >
-            <ListChecks className="h-3.5 w-3.5" />
-            Tarefas ({state.tasks.filter((t) => t.status === 'completed').length}/{state.tasks.length})
-          </button>
-          <button
-            onClick={() => setActiveTab('files')}
-            className={`flex items-center justify-center gap-1.5 rounded-lg py-2 font-medium ${
-              activeTab === 'files' ? 'bg-slate-800 text-sky-300' : 'text-slate-400'
-            }`}
-          >
-            <FileCode2 className="h-3.5 w-3.5" />
-            Arquivos ({visibleFiles.length})
-          </button>
-          <button
-            onClick={() => setActiveTab('checkpoints')}
-            className={`flex items-center justify-center gap-1.5 rounded-lg py-2 font-medium ${
-              activeTab === 'checkpoints' ? 'bg-slate-800 text-sky-300' : 'text-slate-400'
-            }`}
-          >
-            <History className="h-3.5 w-3.5" />
-            Checkpoints
-          </button>
+        <nav className="grid grid-cols-5 gap-1 rounded-xl border border-line bg-surface p-1 text-[11px] sm:text-xs">
+          {tabButton('preview', 'Preview', <Gamepad2 className="h-4 w-4" />)}
+          {tabButton('pedidos', 'Pedidos', <MessagesSquare className="h-4 w-4" />)}
+          {tabButton('equipe', 'Equipe', <Users className="h-4 w-4" />)}
+          {tabButton(
+            'tasks',
+            'Tarefas',
+            <ListChecks className="h-4 w-4" />,
+            `(${doneTasks}/${state.tasks.length})`
+          )}
+          {tabButton(
+            'files',
+            'Arquivos',
+            <FileCode2 className="h-4 w-4" />,
+            `(${visibleFiles.length})`
+          )}
         </nav>
 
         {/* Conteúdo da Aba Selecionada */}
@@ -290,32 +323,63 @@ export function StudioDashboard({ projectId, initialState }: StudioDashboardProp
           <GamePreviewSandbox files={state.files} epoch={state.leaseEpoch} />
         )}
 
+        {activeTab === 'pedidos' && (
+          <section className="rounded-2xl border border-line bg-surface/80 p-5">
+            <div className="flex items-center gap-2 text-neon-cyan">
+              <Sparkles className="h-5 w-5" />
+              <h2 className="text-base font-semibold">Pedidos — em breve</h2>
+            </div>
+            <p className="mt-3 text-sm leading-relaxed text-muted">
+              Os pedidos chegam na Fase 4. Aqui você vai pedir mudanças e adições neste jogo,
+              como num chat normal, e acompanhar o andamento de cada pedido.
+            </p>
+          </section>
+        )}
+
+        {activeTab === 'equipe' && (
+          <section className="rounded-2xl border border-line bg-surface/80 p-5">
+            <div className="flex items-center gap-2 text-neon-cyan">
+              <Users className="h-5 w-5" />
+              <h2 className="text-base font-semibold">Equipe — em breve</h2>
+            </div>
+            <p className="mt-3 text-sm leading-relaxed text-muted">
+              O chat da equipe chega na Fase 4. Aqui as IAs conversam entre si sobre este jogo
+              — quem assumiu cada tarefa, passagens de bastão e riscos — e você só lê.
+            </p>
+          </section>
+        )}
+
         {activeTab === 'tasks' && (
           <section className="space-y-2.5">
+            {state.tasks.length === 0 && (
+              <p className="rounded-2xl border border-dashed border-line bg-surface/60 p-4 text-sm text-muted">
+                Nenhuma tarefa ainda. O planejador chega na Fase 4.
+              </p>
+            )}
             {state.tasks.map((task) => (
               <div
                 key={task.id}
-                className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5 text-xs"
+                className="rounded-2xl border border-line bg-surface/80 p-3.5 text-xs"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <h3 className="font-bold text-slate-100">{task.title}</h3>
-                    <p className="mt-1 text-slate-400">{task.description}</p>
+                    <h3 className="font-bold text-ink">{task.title}</h3>
+                    <p className="mt-1 text-muted">{task.description}</p>
                   </div>
                   <span
                     className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
                       task.status === 'completed'
-                        ? 'bg-emerald-950 text-emerald-300'
+                        ? 'bg-success/15 text-success'
                         : task.status === 'assigned'
-                          ? 'bg-sky-950 text-sky-300'
-                          : 'bg-slate-800 text-slate-300'
+                          ? 'bg-neon-cyan/15 text-neon-cyan'
+                          : 'bg-elevated text-muted'
                     }`}
                   >
                     {task.status}
                   </span>
                 </div>
 
-                <div className="mt-2.5 flex flex-wrap gap-2 text-[11px] text-slate-400">
+                <div className="mt-2.5 flex flex-wrap gap-2 text-[11px] text-muted">
                   <span>Agente: {task.assignedAgentId ?? 'aguardando'}</span>
                   <span>•</span>
                   <span>
@@ -336,8 +400,8 @@ export function StudioDashboard({ projectId, initialState }: StudioDashboardProp
                   onClick={() => setSelectedFilePath(file.path)}
                   className={`rounded-lg border px-3 py-1.5 font-mono text-xs ${
                     currentFile?.path === file.path
-                      ? 'border-sky-500 bg-sky-950/50 text-sky-200'
-                      : 'border-slate-800 bg-slate-900 text-slate-400'
+                      ? 'border-neon-cyan bg-neon-cyan/10 text-neon-cyan'
+                      : 'border-line bg-surface text-muted'
                   }`}
                 >
                   {file.path} (v{file.currentVersion})
@@ -346,59 +410,24 @@ export function StudioDashboard({ projectId, initialState }: StudioDashboardProp
             </div>
 
             {currentFile && (
-              <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
-                <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2 text-[11px] text-slate-400">
+              <div className="overflow-hidden rounded-2xl border border-line bg-surface">
+                <div className="flex items-center justify-between border-b border-line px-3 py-2 text-[11px] text-muted">
                   <span className="font-mono">{currentFile.path}</span>
                   <span>
                     v{currentFile.currentVersion} • por {currentFile.updatedByAgent ?? 'sistema'}
                   </span>
                 </div>
-                <pre className="max-h-[420px] overflow-auto p-3 font-mono text-xs leading-relaxed text-slate-200">
+                <pre className="max-h-[420px] overflow-auto p-3 font-mono text-xs leading-relaxed text-ink">
                   {currentFile.content}
                 </pre>
               </div>
             )}
-          </section>
-        )}
-
-        {activeTab === 'checkpoints' && (
-          <section className="space-y-3">
-            <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3 text-xs">
-              <h3 className="mb-2 font-bold text-slate-200">Diário de Eventos (Camada Raw)</h3>
-              <div className="space-y-1.5">
-                {state.events.map((evt) => (
-                  <div
-                    key={evt.id}
-                    className="rounded-lg border border-slate-800/80 bg-slate-950 px-2.5 py-1.5 text-[11px] text-slate-300"
-                  >
-                    <span className="mr-2 font-mono text-sky-400">[{evt.eventType}]</span>
-                    {evt.summary}
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {state.checkpoints.map((cp) => (
-              <div
-                key={cp.id}
-                className="rounded-xl border border-slate-800 bg-slate-900/80 p-3 text-xs"
-              >
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="font-bold text-sky-300">
-                    Turno #{cp.turnNumber} — {cp.agentId}
-                  </span>
-                  <span className="font-mono text-[11px] text-slate-400">
-                    epoch #{cp.leaseEpoch} • {cp.status}
-                  </span>
-                </div>
-                <p className="mb-2 text-slate-300">
-                  <strong>Instrução ao sucessor:</strong> {cp.payload.instructions_for_successor}
-                </p>
-                <pre className="max-h-60 overflow-auto rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] text-slate-400">
-                  {JSON.stringify(cp.payload, null, 2)}
-                </pre>
-              </div>
-            ))}
+            {visibleFiles.length === 0 && (
+              <p className="rounded-2xl border border-dashed border-line bg-surface/60 p-4 text-sm text-muted">
+                Nenhum arquivo ainda. Os arquivos aparecem quando as IAs começarem a construir
+                o jogo.
+              </p>
+            )}
           </section>
         )}
       </main>
