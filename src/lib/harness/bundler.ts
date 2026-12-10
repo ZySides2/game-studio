@@ -20,13 +20,22 @@ export const LOOP_CRITERIA_RE =
  * `expectLoop` (padrão true): quando false, 0 frames não veta — o jogo só
  * precisa carregar sem erros (tarefa de esqueleto/setup). O relatório
  * registra um AVISO em vez do veto.
+ *
+ * `assetUrls`: mapa caminho lógico → URL assinada dos assets enviados
+ * (ex.: {'assets/sprite.png': 'https://...'}). O código do jogo referencia
+ * os assets pelo caminho lógico; o preview resolve para a URL real de dois
+ * jeitos: (1) o helper global `__assetUrl('assets/sprite.png')` e (2) a
+ * reescrita das ocorrências literais `'assets/...'` no código e no HTML.
+ * Caminhos fora do mapa ficam como estão (o jogo dá 404 — é o modelo
+ * inventando um asset que não existe).
  */
 export function buildSandboxedPreviewHtml(
   files: ProjectFile[],
   nonce: string,
-  options?: { expectLoop?: boolean }
+  options?: { expectLoop?: boolean; assetUrls?: Record<string, string> }
 ): string {
   const expectLoop = options?.expectLoop ?? true;
+  const assetUrls = options?.assetUrls ?? {};
   const activeFiles = files.filter((f) => !f.isDeleted);
   const indexFile = activeFiles.find((f) => f.path === 'index.html');
   const jsModules = activeFiles.filter((f) => f.path.endsWith('.js'));
@@ -45,6 +54,12 @@ export function buildSandboxedPreviewHtml(
 (function() {
   const NONCE = ${JSON.stringify(nonce)};
   const EXPECT_LOOP = ${expectLoop ? 'true' : 'false'};
+  // Assets enviados pela usuária: caminho lógico → URL assinada.
+  // O jogo usa __assetUrl('assets/sprite.png') para carregar imagens;
+  // referências literais 'assets/...' no código e no HTML são reescritas
+  // abaixo, antes dos módulos carregarem.
+  window.__ASSET_URLS__ = ${JSON.stringify(assetUrls)};
+  window.__assetUrl = function(p) { return window.__ASSET_URLS__[p] || p; };
   const runtimeErrors = [];
   let frameCount = 0;
   const startTime = performance.now();
@@ -149,6 +164,20 @@ export function buildSandboxedPreviewHtml(
     return baseParts.join('/');
   }
 
+  // Reescrita de referências literais a assets no código dos módulos
+  // ('assets/sprite.png' ou "assets/sprite.png") para a URL assinada.
+  // Só reescreve caminhos que existem no mapa — o resto fica como está.
+  // (JS puro aqui: este trecho roda dentro do srcdoc; sem backreference —
+  // escapes octais não são permitidos em template literals.)
+  function rewriteAssetRefs(code) {
+    return code.replace(/'assets\/[^']+'|"assets\/[^"]+"/g, function(m) {
+      var quote = m.charAt(0);
+      var path = m.slice(1, -1);
+      var url = window.__ASSET_URLS__[path];
+      return url ? quote + url + quote : m;
+    });
+  }
+
   // Cria blobs em duas passadas para resolver imports relativos entre módulos
   for (const [path, code] of Object.entries(rawModules)) {
     const blob = new Blob([code], { type: 'application/javascript' });
@@ -156,12 +185,14 @@ export function buildSandboxedPreviewHtml(
   }
 
   for (const [path, code] of Object.entries(rawModules)) {
-    const rewritten = code.replace(
-      /(import\s+[\s\S]*?from\s+['"])(\.[^'"]+)(['"])/g,
-      function(_, prefix, rel, suffix) {
-        const target = resolveRelativePath(path, rel);
-        return prefix + (blobUrls[target] || rel) + suffix;
-      }
+    const rewritten = rewriteAssetRefs(
+      code.replace(
+        /(import\s+[\s\S]*?from\s+['"])(\.[^'"]+)(['"])/g,
+        function (_, prefix, rel, suffix) {
+          const target = resolveRelativePath(path, rel);
+          return prefix + (blobUrls[target] || rel) + suffix;
+        }
+      )
     );
     URL.revokeObjectURL(blobUrls[path]);
     blobUrls[path] = URL.createObjectURL(new Blob([rewritten], { type: 'application/javascript' }));
@@ -257,6 +288,22 @@ export function buildSandboxedPreviewHtml(
 })();
 </script>`;
 
+  // Reescrita de referências a assets no HTML do jogo (img src, link href,
+  // url(...) em estilos): só caminhos que existem no mapa de URLs.
+  function rewriteHtmlAssetRefs(html: string): string {
+    let out = html;
+    for (const [assetPath, url] of Object.entries(assetUrls)) {
+      out = out
+        .split(`"${assetPath}"`)
+        .join(`"${url}"`)
+        .split(`'${assetPath}'`)
+        .join(`'${url}'`)
+        .split(`(${assetPath})`)
+        .join(`(${url})`);
+    }
+    return out;
+  }
+
   // O canvas do jogo tem tamanho fixo (800x500) — sem isso, num iframe
   // estreito (celular) ou em tela cheia ele transbordaria ou ficaria
   // pequeno. O estilo só limita a exibição (o buffer de desenho continua
@@ -264,9 +311,11 @@ export function buildSandboxedPreviewHtml(
   const canvasScaleStyle = `<style>canvas{max-width:100%;max-height:100vh;height:auto}</style>`;
 
   // Remove a tag <script type="module" src="./src/main.js"></script> original para não tentar fetch relativo no srcdoc
-  const cleanedHtml = baseHtml.replace(
-    /<script\s+type=["']module["']\s+src=["']\.\/src\/main\.js["']\s*><\/script>/gi,
-    ''
+  const cleanedHtml = rewriteHtmlAssetRefs(
+    baseHtml.replace(
+      /<script\s+type=["']module["']\s+src=["']\.\/src\/main\.js["']\s*><\/script>/gi,
+      ''
+    )
   );
 
   if (cleanedHtml.includes('</head>')) {

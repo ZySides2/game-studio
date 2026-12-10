@@ -30,11 +30,13 @@ interface Props {
   pendingHarness?: PendingHarness | null;
   /** A tarefa em validação pede um jogo rodando (loop)? Padrão true. */
   expectLoop?: boolean;
+  /** Mapa caminho lógico do asset → URL assinada (ex.: {'assets/sprite.png': 'https://...'}). */
+  assetUrls?: Record<string, string>;
   /** Chamado quando o servidor decide o turno (para recarregar o projeto). */
   onHarnessDone?: () => void;
 }
 
-export function GamePreviewSandbox({ files, epoch, projectId, pendingHarness, expectLoop, onHarnessDone }: Props) {
+export function GamePreviewSandbox({ files, epoch, projectId, pendingHarness, expectLoop, assetUrls, onHarnessDone }: Props) {
   const [runCounter, setRunCounter] = useState(0);
   const [report, setReport] = useState<HarnessReport | null>(null);
   const [sending, setSending] = useState(false);
@@ -102,8 +104,8 @@ export function GamePreviewSandbox({ files, epoch, projectId, pendingHarness, ex
 
   const nonce = useMemo(() => `nonce_${epoch}_${runCounter}`, [epoch, runCounter]);
   const srcDoc = useMemo(
-    () => buildSandboxedPreviewHtml(files, nonce, { expectLoop: expectLoop ?? true }),
-    [files, nonce, expectLoop]
+    () => buildSandboxedPreviewHtml(files, nonce, { expectLoop: expectLoop ?? true, assetUrls }),
+    [files, nonce, expectLoop, assetUrls]
   );
   const currentNonceRef = useRef(nonce);
   currentNonceRef.current = nonce;

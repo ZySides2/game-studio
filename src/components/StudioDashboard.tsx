@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { StudioProjectState } from '@/lib/types';
 import { createInitialDemoState } from '@/lib/demo-seed';
@@ -9,6 +9,8 @@ import { LOOP_CRITERIA_RE } from '@/lib/harness/bundler';
 import { PedidosChat } from '@/components/PedidosChat';
 import { EquipeChat } from '@/components/EquipeChat';
 import { postAi, isEdgeBackend } from '@/lib/ai-backend';
+import { buildGameZip, triggerBlobDownload } from '@/lib/download-zip';
+import type { AssetKind } from '@/lib/assets/types';
 import {
   Play,
   AlertOctagon,
@@ -22,7 +24,18 @@ import {
   DollarSign,
   MessagesSquare,
   Users,
+  Download,
 } from 'lucide-react';
+
+interface AssetItem {
+  id: string;
+  path: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: AssetKind;
+  createdAt: string;
+  url: string | null;
+}
 
 type MobileTab = 'preview' | 'pedidos' | 'equipe' | 'tasks' | 'files';
 
@@ -82,6 +95,70 @@ export function StudioDashboard({
           : null;
       })()
     : null;
+
+  // --- Assets do projeto (aba Arquivos; URLs assinadas de 1h) ---
+  const [assets, setAssets] = useState<AssetItem[]>([]);
+  const [downloading, setDownloading] = useState(false);
+
+  async function fetchAssets(): Promise<AssetItem[]> {
+    if (!projectId) return [];
+    try {
+      const res = await fetch(`/api/assets?projectId=${projectId}`);
+      if (!res.ok) return [];
+      const data = await res.json();
+      const list = (data.assets ?? []) as AssetItem[];
+      setAssets(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }
+
+  useEffect(() => {
+    void fetchAssets();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
+
+  // Mapa caminho lógico → URL assinada, para o Preview resolver `assets/...`
+  // e para o zip baixar os bytes.
+  const assetUrls = useMemo(
+    () =>
+      Object.fromEntries(
+        assets.filter((a) => a.url).map((a) => [a.path, a.url as string])
+      ),
+    [assets]
+  );
+
+  async function handleDownloadZip() {
+    if (downloading) return;
+    setDownloading(true);
+    try {
+      const list = await fetchAssets(); // URLs novas (as antigas expiram em 1h)
+      const { blob, failedAssets } = await buildGameZip({
+        gameName: state.name,
+        files: state.files,
+        assets: list
+          .filter((a) => a.url)
+          .map((a) => ({ path: a.path, url: a.url as string })),
+      });
+      const safeName =
+        state.name
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || 'jogo';
+      triggerBlobDownload(blob, `${safeName}.zip`);
+      setBanner(
+        failedAssets.length > 0
+          ? `Jogo baixado, mas ${failedAssets.length} asset(s) não entraram no zip (${failedAssets.join(', ')}).`
+          : 'Jogo baixado! Abra o index.html dentro do zip para jogar.'
+      );
+    } catch {
+      setBanner('Não consegui montar o zip. Tente de novo.');
+    } finally {
+      setDownloading(false);
+    }
+  }
 
   async function reloadFromServer(): Promise<StudioProjectState | null> {
     if (!projectId) return null;
@@ -516,6 +593,22 @@ export function StudioDashboard({
           </section>
         )}
 
+        {/* Baixar o jogo: zip com todos os arquivos + assets, pronto para jogar offline */}
+        <section className="flex flex-wrap items-center gap-2">
+          <button
+            disabled={downloading}
+            onClick={() => void handleDownloadZip()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-surface px-3 py-2.5 text-xs font-semibold text-ink hover:bg-elevated disabled:opacity-40"
+            title="Baixa um .zip com index.html, src/main.js e os assets — funciona offline."
+          >
+            <Download className="h-4 w-4 text-muted" />
+            {downloading ? 'Montando o zip…' : 'Baixar jogo (.zip)'}
+          </button>
+          <span className="text-[11px] text-muted">
+            O zip inclui os assets enviados e um README explicando como jogar.
+          </span>
+        </section>
+
         {/* Sem agentes no modo live: guia para a aba APIs */}
         {runtimeMode === 'live' && projectId && !hasAgents && (
           <section className="rounded-2xl border border-accent/40 bg-accent/10 p-4 text-sm">
@@ -558,6 +651,7 @@ export function StudioDashboard({
             projectId={projectId}
             pendingHarness={pendingHarness}
             expectLoop={harnessExpectLoop}
+            assetUrls={assetUrls}
             onHarnessDone={handleHarnessDone}
           />
         )}
