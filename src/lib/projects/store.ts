@@ -1,9 +1,15 @@
 import { NextResponse } from 'next/server';
-import { createInitialDemoState } from '@/lib/demo-seed';
+import { createEmptyProjectState, createInitialDemoState } from '@/lib/demo-seed';
 import { getUserClient } from '@/lib/auth/server';
 import type { StudioProjectState } from '@/lib/types';
 
 type UserClient = NonNullable<Awaited<ReturnType<typeof getUserClient>>>['supabase'];
+
+export interface AgentDotInfo {
+  id: string;
+  displayName: string;
+  provider: string;
+}
 
 export interface ProjectSummary {
   id: string;
@@ -13,6 +19,8 @@ export interface ProjectSummary {
   progressDone: number;
   progressTotal: number;
   updatedAt: string;
+  coverDataUrl: string | null;
+  agents: AgentDotInfo[];
 }
 
 interface SummaryRow {
@@ -23,6 +31,8 @@ interface SummaryRow {
   progress_done: number;
   progress_total: number;
   updated_at: string;
+  cover_data_url?: string | null;
+  state?: StudioProjectState | null;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -32,6 +42,9 @@ export function isValidProjectId(id: string): boolean {
 }
 
 function toSummary(r: SummaryRow): ProjectSummary {
+  const agents = (r.state?.agents ?? [])
+    .filter((a) => a.tokensUsed > 0)
+    .map((a) => ({ id: a.id, displayName: a.displayName, provider: a.provider }));
   return {
     id: r.id,
     title: r.title,
@@ -40,6 +53,8 @@ function toSummary(r: SummaryRow): ProjectSummary {
     progressDone: r.progress_done,
     progressTotal: r.progress_total,
     updatedAt: r.updated_at,
+    coverDataUrl: r.cover_data_url ?? null,
+    agents,
   };
 }
 
@@ -51,28 +66,38 @@ function progressOf(state: StudioProjectState) {
 }
 
 export async function listProjects(supabase: UserClient): Promise<ProjectSummary[]> {
-  const { data, error } = await supabase
-    .from('studio_projects')
-    .select('id,title,prompt,status,progress_done,progress_total,updated_at')
-    .order('updated_at', { ascending: false });
-  if (error) throw new Error(error.message);
-  return ((data ?? []) as SummaryRow[]).map(toSummary);
+  try {
+    const { data, error } = await supabase
+      .from('studio_projects')
+      .select(
+        'id,title,prompt,status,progress_done,progress_total,updated_at,cover_data_url,state'
+      )
+      .order('updated_at', { ascending: false });
+    if (error) throw error;
+    return ((data ?? []) as SummaryRow[]).map(toSummary);
+  } catch {
+    // A coluna cover_data_url só existe depois da migração 002: sem ela,
+    // volta ao select antigo para a biblioteca não quebrar antes do SQL rodar.
+    const { data, error } = await supabase
+      .from('studio_projects')
+      .select('id,title,prompt,status,progress_done,progress_total,updated_at')
+      .order('updated_at', { ascending: false });
+    if (error) throw new Error(error.message);
+    return ((data ?? []) as SummaryRow[]).map(toSummary);
+  }
 }
 
 export async function createProject(
   supabase: UserClient,
   ownerId: string,
   title: string,
-  prompt: string
+  prompt: string,
+  example = true
 ): Promise<string> {
   const id = crypto.randomUUID();
-  // Por enquanto o conteúdo do jogo é o Pong de demonstração; o planejador vem depois.
-  const state: StudioProjectState = {
-    ...createInitialDemoState(),
-    id,
-    name: title,
-    promptOriginal: prompt,
-  };
+  const state: StudioProjectState = example
+    ? { ...createInitialDemoState(), id, name: title, promptOriginal: prompt }
+    : { ...createEmptyProjectState(), id, name: title, promptOriginal: prompt };
   const { error } = await supabase.from('studio_projects').insert({
     id,
     owner_id: ownerId,

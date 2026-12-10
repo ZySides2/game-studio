@@ -19,7 +19,7 @@ export async function POST(req: NextRequest) {
   const ctx = await getUserClient();
   if (!ctx) return NextResponse.json({ error: 'Faça login para continuar.' }, { status: 401 });
 
-  let body: { title?: unknown; prompt?: unknown };
+  let body: { title?: unknown; prompt?: unknown; example?: unknown };
   try {
     body = await req.json();
   } catch {
@@ -28,6 +28,7 @@ export async function POST(req: NextRequest) {
 
   const title = typeof body.title === 'string' ? body.title.trim() : '';
   const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  const example = body.example !== false;
   if (!title || title.length > 80) {
     return NextResponse.json(
       { error: 'Dê um nome ao projeto (até 80 caracteres).' },
@@ -39,7 +40,7 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const id = await createProject(ctx.supabase, ctx.user.id, title, prompt);
+    const id = await createProject(ctx.supabase, ctx.user.id, title, prompt, example);
     return NextResponse.json({ id });
   } catch (error) {
     return NextResponse.json(

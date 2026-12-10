@@ -313,3 +313,48 @@ requestAnimationFrame(loop);
     ],
   };
 }
+
+/**
+ * Estado de um jogo novo sem o exemplo (Fase 1).
+ * Guarda o pedido na biblioteca, sem tarefas nem arquivos: o planejador
+ * (Fase 4) transforma o pedido em tarefas. Os agentes existem, mas com
+ * zero uso, então nenhuma bolinha de IA aparece no card até trabalharem.
+ */
+export function createEmptyProjectState(): StudioProjectState {
+  const base = createInitialDemoState();
+  const now = new Date().toISOString();
+  return {
+    ...base,
+    status: 'active',
+    activeAgentId: null,
+    activeTaskId: null,
+    activeOperationId: null,
+    leaseExpiresAt: null,
+    leaseEpoch: 1,
+    totalCostUsd: 0,
+    agents: base.agents.map((a) => ({
+      ...a,
+      tokensUsed: 0,
+      costUsedUsd: 0,
+      status: 'available' as const,
+      lastDispatchedAt: null,
+      cooldownUntil: null,
+    })),
+    tasks: [],
+    files: [],
+    fileVersions: [],
+    checkpoints: [],
+    events: [
+      {
+        id: `evt-${crypto.randomUUID()}`,
+        taskId: null,
+        agentId: null,
+        actorType: 'system' as const,
+        layer: 'raw' as const,
+        eventType: 'project_created',
+        summary: 'Pedido registrado. Aguardando o planejador (Fase 4) para virar tarefas.',
+        createdAt: now,
+      },
+    ],
+  };
+}
