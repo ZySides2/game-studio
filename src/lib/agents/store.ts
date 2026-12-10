@@ -87,6 +87,39 @@ function toRow(r: AgentDbRow): AgentRow {
 
 export const PROVIDER_KINDS: ProviderKind[] = ['anthropic', 'google', 'openai_compatible'];
 
+/** Agente com o uso de hoje e o status derivado (para a tela /apis). */
+export interface AgentWithUsage extends AgentPublic {
+  usedTodayTokens: number;
+  usedTodayPct: number;
+  status: 'available' | 'warning' | 'exhausted' | 'cooldown' | 'paused';
+}
+
+export function attachTodayUsage(
+  agents: AgentPublic[],
+  usage: Map<string, number>,
+  now = Date.now()
+): AgentWithUsage[] {
+  return agents.map((agent) => {
+    const usedTodayTokens = usage.get(agent.id) ?? 0;
+    const usedTodayPct =
+      agent.dailyTokenLimit > 0
+        ? Number(((usedTodayTokens / agent.dailyTokenLimit) * 100).toFixed(1))
+        : 0;
+    const inCooldown =
+      agent.cooldownUntil !== null && new Date(agent.cooldownUntil).getTime() > now;
+    const status: AgentWithUsage['status'] = !agent.isEnabled
+      ? 'paused'
+      : inCooldown
+        ? 'cooldown'
+        : usedTodayPct >= 100
+          ? 'exhausted'
+          : usedTodayPct >= 85
+            ? 'warning'
+            : 'available';
+    return { ...agent, usedTodayTokens, usedTodayPct, status };
+  });
+}
+
 export function isProviderKind(value: unknown): value is ProviderKind {
   return typeof value === 'string' && (PROVIDER_KINDS as string[]).includes(value);
 }

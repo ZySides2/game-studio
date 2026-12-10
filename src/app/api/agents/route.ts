@@ -2,18 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getUserClient } from '@/lib/auth/server';
 import { encryptApiKey, isKeysSecretConfigured, keyLast4 } from '@/lib/crypto/keys';
 import {
+  attachTodayUsage,
   createAgent,
   listAgents,
   todayUsageByAgent,
-  type AgentPublic,
 } from '@/lib/agents/store';
 import { parseAgentForm } from '@/lib/agents/validate';
-
-export interface AgentWithUsage extends AgentPublic {
-  usedTodayTokens: number;
-  usedTodayPct: number;
-  status: 'available' | 'warning' | 'exhausted' | 'cooldown' | 'paused';
-}
 
 export async function GET() {
   const ctx = await getUserClient();
@@ -23,32 +17,8 @@ export async function GET() {
       listAgents(ctx.supabase),
       todayUsageByAgent(ctx.supabase, ctx.user.id),
     ]);
-    const now = Date.now();
-    const withUsage: AgentWithUsage[] = agents.map((agent) => {
-      const usedTodayTokens = usage.get(agent.id) ?? 0;
-      const usedTodayPct =
-        agent.dailyTokenLimit > 0
-          ? Number(((usedTodayTokens / agent.dailyTokenLimit) * 100).toFixed(1))
-          : 0;
-      const inCooldown =
-        agent.cooldownUntil !== null && new Date(agent.cooldownUntil).getTime() > now;
-      return {
-        ...agent,
-        usedTodayTokens,
-        usedTodayPct,
-        status: !agent.isEnabled
-          ? 'paused'
-          : inCooldown
-            ? 'cooldown'
-            : usedTodayPct >= 100
-              ? 'exhausted'
-              : usedTodayPct >= 85
-                ? 'warning'
-                : 'available',
-      };
-    });
     return NextResponse.json({
-      agents: withUsage,
+      agents: attachTodayUsage(agents, usage),
       secretConfigured: isKeysSecretConfigured(),
     });
   } catch (error) {

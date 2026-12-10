@@ -1,19 +1,37 @@
-import { KeyRound } from 'lucide-react';
-import { SoonPage } from '@/components/SoonPage';
+import { redirect } from 'next/navigation';
+import { getUserClient } from '@/lib/auth/server';
+import { isKeysSecretConfigured } from '@/lib/crypto/keys';
+import {
+  attachTodayUsage,
+  listAgents,
+  todayUsageByAgent,
+  type AgentWithUsage,
+} from '@/lib/agents/store';
+import { ApisManager } from '@/components/ApisManager';
 
-export default function ApisPage() {
+export const dynamic = 'force-dynamic';
+
+export default async function ApisPage() {
+  const ctx = await getUserClient();
+  if (!ctx) redirect('/login');
+
+  let agents: AgentWithUsage[] = [];
+  let loadError: string | null = null;
+  try {
+    const [list, usage] = await Promise.all([
+      listAgents(ctx.supabase),
+      todayUsageByAgent(ctx.supabase, ctx.user.id),
+    ]);
+    agents = attachTodayUsage(list, usage);
+  } catch (error) {
+    loadError = error instanceof Error ? error.message : 'Erro ao carregar agentes.';
+  }
+
   return (
-    <SoonPage
-      icon={KeyRound}
-      title="APIs"
-      subtitle="Cadastre quantas APIs quiser. Cada uma vira um agente da equipe."
-      items={[
-        'Presets para Anthropic, Google Gemini e serviços compatíveis com OpenAI.',
-        'Botão Testar para validar a chave antes de usar.',
-        'Limite diário de tokens por agente e pausa geral.',
-        'Suas chaves ficam criptografadas no servidor e nunca aparecem na tela.',
-      ]}
-      note="O cadastro de APIs chega na Fase 2. Nunca cole chaves de API no chat: o cadastro será feito só dentro desta tela, direto no servidor."
+    <ApisManager
+      initialAgents={agents}
+      loadError={loadError}
+      secretConfigured={isKeysSecretConfigured()}
     />
   );
 }
