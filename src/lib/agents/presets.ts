@@ -67,8 +67,21 @@ export const API_PRESETS: ApiPreset[] = [
     label: 'OpenRouter',
     providerKind: 'openai_compatible',
     baseUrl: 'https://openrouter.ai/api/v1',
-    modelSuggestion: 'openai/gpt-5.5',
-    modelHint: 'Confira o nome atual em openrouter.ai → Models.',
+    // Roteador gratuito: escolhe um modelo :free disponível. Os modelos
+    // grátis giram rápido; o limite é 50 req/dia sem créditos comprados.
+    modelSuggestion: 'openrouter/free',
+    modelHint: 'Grátis: qualquer modelo com :free no final. Veja a lista em openrouter.ai → Models.',
+  },
+  {
+    key: 'github_models',
+    label: 'GitHub Models',
+    providerKind: 'openai_compatible',
+    baseUrl: 'https://models.github.ai/inference',
+    // Grátis para qualquer conta GitHub: crie um token fino (fine-grained)
+    // com permissão Models: read-only e use-o como chave. Limites de
+    // 50–150 req/dia conforme o modelo. Verificado em 10/12/2026.
+    modelSuggestion: 'openai/gpt-4o',
+    modelHint: 'Token em github.com → Settings → Developer settings → Personal access tokens (Models: read).',
   },
   {
     key: 'mistral',
