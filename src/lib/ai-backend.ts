@@ -4,8 +4,8 @@
  *
  * A Vercel grátis mata cada chamada em 10s; as Edge Functions dão 150s
  * por chamada no plano grátis do Supabase. A virada é pela variável
- * `NEXT_PUBLIC_AI_BACKEND` ('vercel' | 'edge'), com padrão 'vercel' —
- * as rotas da Vercel ficam no lugar e continuam funcionando.
+ * `NEXT_PUBLIC_AI_BACKEND` ('vercel' | 'edge'), com padrão 'edge' —
+ * as rotas da Vercel ficam no lugar como fallback e continuam funcionando.
  *
  * No modo 'edge', cada chamada vai para
  * `<NEXT_PUBLIC_SUPABASE_URL>/functions/v1/<função>` com o JWT do usuário
@@ -18,7 +18,7 @@ import { createSupabaseBrowserClient } from '@/lib/supabase/client';
 export type AiBackend = 'vercel' | 'edge';
 
 export const AI_BACKEND: AiBackend =
-  process.env.NEXT_PUBLIC_AI_BACKEND === 'edge' ? 'edge' : 'vercel';
+  process.env.NEXT_PUBLIC_AI_BACKEND === 'vercel' ? 'vercel' : 'edge';
 
 export function isEdgeBackend(): boolean {
   return AI_BACKEND === 'edge';

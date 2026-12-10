@@ -51,7 +51,7 @@ Legenda: [feito], [a fazer]
 ## Migração das rotas de IA para Supabase Edge Functions (10/12/2026)
 
 - **Motivo:** a Vercel grátis mata cada chamada em 10s e os modelos batiam no teto (planejador, turno e Papo). As Edge Functions dão 150s por chamada no plano grátis.
-- **Feito:** 5 funções em `supabase/functions/` (`planejar`, `turno`, `papo`, `revisar`, `testar-chave`) + `_shared/` com cópias adaptadas de `src/lib`; cliente em `src/lib/ai-backend.ts` atrás da flag `NEXT_PUBLIC_AI_BACKEND` (padrão `'vercel'`). Detalhes em `docs/06-edge-functions.md`.
+- **Feito:** 5 funções em `supabase/functions/` (`planejar`, `turno`, `papo`, `revisar`, `testar-chave`) + `_shared/` com cópias adaptadas de `src/lib`; cliente em `src/lib/ai-backend.ts` atrás da flag `NEXT_PUBLIC_AI_BACKEND` (padrão `'edge'` desde a virada em 10/12/2026). Detalhes em `docs/06-edge-functions.md`.
 - **Pendente:** publicar as funções e configurar os segredos (`supabase functions deploy...` + `supabase secrets set...`) — precisa de um token de acesso ao Supabase, que não existe neste ambiente. Só depois, com o deploy verificado, a flag vira `'edge'` na Vercel. As rotas antigas continuam no lugar como fallback.
 
 ## Itens do roadmap antigo (mapeados para as fases)

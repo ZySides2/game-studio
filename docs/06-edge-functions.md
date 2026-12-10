@@ -84,8 +84,11 @@ de `src/lib`): `adapters.ts`, `keys.ts`, `agents.ts`, `projects.ts`,
   com `projectId` → `turno`; demo/simulações ficam na Vercel),
   `ApisManager.testAgent` (→ `testar-chave`), `ProjectsHome.createNew`
   (fire-and-forget de pedidos → `planejar`).
-- **Padrão é `'vercel'`** (`NEXT_PUBLIC_AI_BACKEND=vercel` em
-  `.env.example`). As rotas da Vercel não foram apagadas.
+- **Padrão é `'edge'`** (virada em 10/12/2026; antes era `'vercel'`).
+  O padrão vive em `src/lib/ai-backend.ts` — para voltar, basta trocar
+  o padrão lá e dar push; a Vercel redeploya sozinha. A variável
+  `NEXT_PUBLIC_AI_BACKEND` ainda pode forçar `'vercel'`. As rotas da
+  Vercel não foram apagadas.
 
 ## Segredos necessários (NOMES apenas — nunca valores)
 
@@ -126,12 +129,13 @@ supabase functions list
 1. Publicar as funções e os segredos (acima).
 2. Testar uma função direto (ex.: Testar na aba APIs) com a flag ainda
    em `'vercel'` — não muda nada, só confirma que o site está íntegro.
-3. Na Vercel, projeto `game-studio-zuub` → Settings → Environment
-   Variables → `NEXT_PUBLIC_AI_BACKEND` = `edge` → Save → Redeploy.
+3. Trocar o padrão em `src/lib/ai-backend.ts` para `'edge'` e dar push
+   — a Vercel redeploya sozinha, sem mexer no painel. (A variável
+   `NEXT_PUBLIC_AI_BACKEND` continua podendo forçar `'vercel'`.)
 4. Validar no celular: Testar uma API na aba APIs; mandar um pedido no
    Pedidos (o plano deve aparecer sem o erro de 10s); um Papo com
-   "Todos"; um turno. Se algo falhar, voltar a flag para `vercel` e
-   republicar — as rotas antigas continuam lá.
+   "Todos"; um turno. Se algo falhar, voltar o padrão para `vercel` e
+   dar push — as rotas antigas continuam lá.
 
 ## Verificação feita neste passo (10/12/2026)
 
