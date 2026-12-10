@@ -53,7 +53,12 @@ export async function listPapoMessages(
     .order('created_at', { ascending: false })
     .limit(limit);
   if (error) throw new Error(error.message);
-  return ((data ?? []) as ChatMessageDbRow[]).map(toRow).reverse();
+  // Mensagens de agentes removidos (agent_id vira null ao apagar) não
+  // aparecem: nem no histórico, nem no contexto do Papo.
+  return ((data ?? []) as ChatMessageDbRow[])
+    .map(toRow)
+    .filter((m) => m.authorType !== 'agent' || m.agentId !== null)
+    .reverse();
 }
 
 export interface InsertChatMessageInput {

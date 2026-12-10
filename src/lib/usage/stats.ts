@@ -59,7 +59,6 @@ export interface UsageAgentStat {
   dailyTokenLimit: number;
   status: AgentWithUsage['status'];
   cooldownUntil: string | null;
-  removed: boolean;
 }
 
 export interface UsageStats {
@@ -92,6 +91,12 @@ export async function getUsageStats(
     todayUsageByAgent(supabase, ownerId),
   ]);
   const withUsage = attachTodayUsage(agents, usedToday);
+  // Agentes removidos não aparecem em lugar nenhum: os eventos deles
+  // (agent_id vira null ao apagar) ficam fora de totais, ranking, gráfico
+  // e "trabalhando agora".
+  const liveIds = new Set(withUsage.map((a) => a.id));
+  const isLiveEvent = (e: { agent_id: string | null }): boolean =>
+    e.agent_id !== null && liveIds.has(e.agent_id);
 
   // Eventos do período escolhido.
   let eventsQuery = supabase
@@ -105,7 +110,7 @@ export async function getUsageStats(
   if (rangeStart) eventsQuery = eventsQuery.gte('created_at', rangeStart);
   const { data: eventsData, error: eventsError } = await eventsQuery;
   if (eventsError) throw new Error(eventsError.message);
-  const events = (eventsData ?? []) as UsageEventRow[];
+  const events = ((eventsData ?? []) as UsageEventRow[]).filter(isLiveEvent);
 
   // Eventos dos últimos 7 dias para o gráfico (reaproveita a consulta
   // quando o período já é 7d).
@@ -113,13 +118,13 @@ export async function getUsageStats(
   if (range !== '7d') {
     const { data: chartData, error: chartError } = await supabase
       .from('usage_events')
-      .select('input_tokens,output_tokens,created_at')
+      .select('agent_id,input_tokens,output_tokens,created_at')
       .eq('owner_id', ownerId)
       .gte('created_at', chartStart)
       .order('created_at', { ascending: false })
       .limit(5000);
     if (chartError) throw new Error(chartError.message);
-    chartEvents = (chartData ?? []) as UsageEventRow[];
+    chartEvents = ((chartData ?? []) as UsageEventRow[]).filter(isLiveEvent);
   }
 
   // Último evento bem-sucedido (para o "trabalhando agora").
@@ -134,7 +139,10 @@ export async function getUsageStats(
     | { agent_id: string | null; agent_name: string; created_at: string }
     | undefined;
   const workingNow =
-    last && now.getTime() - new Date(last.created_at).getTime() <= 10 * 60 * 1000
+    last &&
+    last.agent_id !== null &&
+    liveIds.has(last.agent_id) &&
+    now.getTime() - new Date(last.created_at).getTime() <= 10 * 60 * 1000
       ? { agentId: last.agent_id, name: last.agent_name, at: last.created_at }
       : null;
 
@@ -150,8 +158,8 @@ export async function getUsageStats(
     }
   }
 
-  // Agregado por agente (chave: id do agente; eventos de agentes apagados
-  // agrupam por nome).
+  // Agregado por agente (só agentes vivos chegam aqui; os removidos já
+  // foram filtrados acima).
   interface Agg {
     tokens: number;
     cost: number;
@@ -162,7 +170,7 @@ export async function getUsageStats(
   const agg = new Map<string, Agg>();
   const nameByKey = new Map<string, { name: string; providerKind: string }>();
   for (const e of events) {
-    const key = e.agent_id ?? `nome:${e.agent_name}`;
+    const key = e.agent_id as string;
     const cur = agg.get(key) ?? { tokens: 0, cost: 0, hasCost: false, calls: 0, errors429: 0 };
     cur.tokens += (e.input_tokens ?? 0) + (e.output_tokens ?? 0);
     if (e.cost_usd !== null && e.cost_usd !== undefined) {
@@ -183,7 +191,7 @@ export async function getUsageStats(
     const base = byId.get(key);
     stats.push({
       id: base ? base.id : null,
-      name: base ? base.displayName : (nameByKey.get(key)?.name ?? 'Agente removido'),
+      name: base ? base.displayName : (nameByKey.get(key)?.name ?? 'Agente'),
       providerKind: base ? base.providerKind : (nameByKey.get(key)?.providerKind ?? ''),
       tokens: a.tokens,
       costUsd: a.hasCost ? Number(a.cost.toFixed(6)) : null,
@@ -196,7 +204,6 @@ export async function getUsageStats(
       dailyTokenLimit: base ? base.dailyTokenLimit : 0,
       status: base ? base.status : 'paused',
       cooldownUntil: base ? base.cooldownUntil : null,
-      removed: !base,
     });
   }
   // Agentes cadastrados sem eventos no período também aparecem (com zero),
@@ -218,7 +225,6 @@ export async function getUsageStats(
         dailyTokenLimit: a.dailyTokenLimit,
         status: a.status,
         cooldownUntil: a.cooldownUntil,
-        removed: false,
       });
     }
   }

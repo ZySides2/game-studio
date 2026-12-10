@@ -38,7 +38,6 @@ function formatTime(iso: string): string {
 }
 
 function statusChip(a: UsageAgentStat): { label: string; cls: string } {
-  if (a.removed) return { label: 'Removido', cls: 'border-line bg-surface text-muted' };
   switch (a.status) {
     case 'available':
       return { label: 'Disponível', cls: 'border-success/40 bg-success/10 text-success' };
