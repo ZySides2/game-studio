@@ -58,6 +58,7 @@ interface TestResult {
   outputTokens?: number;
   costUsd?: number | null;
   error?: string;
+  errorDetail?: string;
 }
 
 function formatTokens(n: number): string {
@@ -248,6 +249,7 @@ export function ApisManager({
           outputTokens: data.outputTokens,
           costUsd: data.costUsd,
           error: data.error,
+          errorDetail: data.errorDetail,
         },
       }));
     } catch {
@@ -703,7 +705,14 @@ export function ApisManager({
                       Funcionou: o modelo respondeu {result.text ?? 'OK'}.
                     </p>
                   ) : (
-                    <p className="font-semibold">{result.error}</p>
+                    <>
+                      <p className="font-semibold">{result.error}</p>
+                      {result.errorDetail && (
+                        <p className="mt-1 break-words font-mono text-xs opacity-80">
+                          {result.errorDetail}
+                        </p>
+                      )}
+                    </>
                   )}
                   {result.latencyMs !== undefined && (
                     <p className="mt-1 text-xs opacity-80">

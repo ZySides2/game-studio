@@ -116,6 +116,7 @@ export function errorCodeOf(err: unknown): string {
   if (err instanceof ModelNotFoundError) return 'model_not_found';
   if (err instanceof ProviderError) {
     if (err.status === 402) return 'no_credits';
+    if (err.status) return `provider_${err.status}`;
     return 'provider';
   }
   return 'provider';
@@ -138,6 +139,17 @@ export function translateErrorCode(code: string): string {
       return 'Este agente está pausado. Retome para testar.';
     case 'timeout':
       return 'A resposta demorou demais (limite de 10 segundos). Tente de novo.';
+    case 'provider_400':
+      return 'O provedor recusou a chamada (HTTP 400). Verifique o nome do modelo e se a chave é desse provedor.';
+    case 'provider_401':
+    case 'provider_403':
+      return 'O provedor recusou a chave (HTTP 401/403). Confira a chave cadastrada.';
+    case 'provider_404':
+      return 'O provedor não encontrou o modelo (HTTP 404). Confira o nome do modelo.';
+    case 'provider_500':
+    case 'provider_502':
+    case 'provider_503':
+      return 'O provedor está instável no momento. Tente de novo em alguns minutos.';
     default:
       return 'O provedor devolveu um erro. Tente de novo em alguns instantes.';
   }

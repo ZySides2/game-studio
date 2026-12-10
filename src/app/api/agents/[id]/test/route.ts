@@ -94,7 +94,9 @@ export async function POST(_req: NextRequest, { params }: RouteParams) {
     const result = await invoke(config, {
       system: 'Você é um assistente. Responda apenas com a palavra OK.',
       messages: [{ role: 'user', content: 'Responda apenas OK.' }],
-      maxOutputTokens: 16,
+      // 128 para não esbarrar no orçamento mínimo de saída dos modelos
+      // com raciocínio (que rejeitam limites muito pequenos com HTTP 400).
+      maxOutputTokens: 128,
     });
     const latencyMs = Date.now() - startedAt;
     const costUsd = computeCostUsd(
@@ -145,7 +147,15 @@ export async function POST(_req: NextRequest, { params }: RouteParams) {
       await updateAgent(ctx.supabase, agent.id, { cooldownUntil: until });
     }
     return NextResponse.json(
-      { ok: false, errorCode: code, error: translateErrorCode(code), latencyMs },
+      {
+        ok: false,
+        errorCode: code,
+        error: translateErrorCode(code),
+        // Detalhe bruto do provedor (sem chaves) para diagnosticar na tela.
+        errorDetail:
+          error instanceof Error ? error.message.slice(0, 300) : undefined,
+        latencyMs,
+      },
       { status: httpStatusFor(code) }
     );
   }
