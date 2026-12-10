@@ -49,7 +49,9 @@ export const API_PRESETS: ApiPreset[] = [
     label: 'Groq',
     providerKind: 'openai_compatible',
     baseUrl: 'https://api.groq.com/openai/v1',
-    modelSuggestion: 'llama-3.3-70b-versatile',
+    // Llama 3.3 70B foi para o plano Enterprise; o grátis atual é o
+    // gpt-oss-120b (1.000 req/dia, sem cartão). Verificado em 10/12/2026.
+    modelSuggestion: 'openai/gpt-oss-120b',
     modelHint: 'Confira o nome atual em console.groq.com → Models.',
   },
   {
