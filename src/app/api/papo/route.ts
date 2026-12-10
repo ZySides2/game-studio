@@ -6,6 +6,7 @@ import {
   getAgentWithKey,
   listAgents,
   recordUsageEvent,
+  todayUsageByAgent,
   updateAgent,
   type AgentRow,
 } from '@/lib/agents/store';
@@ -87,8 +88,14 @@ export async function POST(req: NextRequest) {
     typeof body.agentId === 'string' && body.agentId !== '' ? body.agentId : 'all';
 
   let agents;
+  let usedToday = new Map<string, number>();
   try {
-    agents = await listAgents(ctx.supabase);
+    const [all, totals] = await Promise.all([
+      listAgents(ctx.supabase),
+      todayUsageByAgent(ctx.supabase, ctx.user.id),
+    ]);
+    agents = all;
+    usedToday = totals;
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : 'Erro ao listar agentes.' },
@@ -125,7 +132,7 @@ export async function POST(req: NextRequest) {
     // IAs disponíveis participarem — e não sempre as 3 primeiras da lista.
     responders = responders
       .filter((a) => !isInCooldown(a))
-      .sort((a, b) => a.usedTodayTokens - b.usedTodayTokens)
+      .sort((a, b) => (usedToday.get(a.id) ?? 0) - (usedToday.get(b.id) ?? 0))
       .slice(0, MAX_REPLIES);
   }
 
