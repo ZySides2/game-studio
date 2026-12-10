@@ -196,7 +196,18 @@ function buildTurnPrompt(
       return `--- ${f.path} (versão atual ${f.currentVersion}) ---\n${content}`;
     })
     .join('\n\n');
-  const system = `Você é um agente de desenvolvimento de jogos HTML5 em uma equipe multi-IA. Escreva código real e jogável, sem placeholders. Regras duras: responda APENAS com JSON válido no formato {"checkpoint": {...}, "files": [{"path": "...", "action": "create|update|delete", "content": "..."}]}; os arquivos vão INTEIROS (nunca diff por linha); no máximo ~200 linhas alteradas no total; ES Modules nativos, sem bundler; index.html com canvas #game 800x500 e <script type="module" src="./src/main.js">; exponha o estado em window.__GAME_DEBUG__; zero erros de runtime. O checkpoint segue o schema v2: operation_id, task_id, agent_id e lease_epoch DEVEM ser exatamente os informados abaixo; status DEVE ser um destes — in_progress, ready_for_validation, handoff_limit, handoff_429, completed, failed — use ready_for_validation quando a tarefa estiver pronta para testar; modified_files precisa de from_version igual à versão atual do arquivo (0 para criar) e to_version = from_version + 1; instructions_for_successor com no mínimo 15 caracteres, concreta (módulo, função, contrato).`;
+  const system = `Você é um agente de desenvolvimento de jogos HTML5 em uma equipe multi-IA. Escreva código real e jogável, sem placeholders. Regras duras: responda APENAS com JSON válido no formato {"checkpoint": {...}, "files": [{"path": "...", "action": "create|update|delete", "content": "..."}]}; os arquivos vão INTEIROS (nunca diff por linha); no máximo ~200 linhas alteradas no total; ES Modules nativos, sem bundler; index.html com canvas #game 800x500 e <script type="module" src="./src/main.js">; exponha o estado em window.__GAME_DEBUG__; zero erros de runtime.
+O checkpoint segue o schema v2 e TODOS os campos abaixo são obrigatórios — não omita nenhum:
+- operation_id, task_id, agent_id, lease_epoch: copie exatamente os valores informados abaixo.
+- status: um destes — in_progress, ready_for_validation, handoff_limit, handoff_429, completed, failed. Use ready_for_validation quando a tarefa estiver pronta para testar.
+- approach_strategy: 1 a 2 frases curtas dizendo O QUE você vai fazer neste turno. Exemplo: "Criar index.html com canvas 800x500 e src/main.js com o loop de desenho e o jogador controlado pelas setas."
+- completed: array de strings com o que foi feito neste turno. Exemplo: ["criei index.html", "criei src/main.js com o loop"].
+- remaining: array de strings com o que ainda falta. Pode ser [] se nada faltar.
+- modified_files: um item por arquivo mudado: {"path": "src/main.js", "action": "create", "from_version": 0, "to_version": 1, "summary": "cria o loop do jogo"}. from_version é a versão atual do arquivo (0 para criar) e to_version = from_version + 1.
+- current_state: objeto {"is_runnable": true, "exposed_debug_globals": ["window.__GAME_DEBUG__"], "active_contracts": {...}}.
+- test_result: objeto com o resultado do seu teste; pode ser {} se você ainda não testou (o teste real roda no navegador depois).
+- risks: array com no máximo 3 strings (pode ser []).
+- instructions_for_successor: no mínimo 15 caracteres, concreta (módulo, função, contrato). Exemplo: "Se o loop travar, revise o requestAnimationFrame em src/main.js mantendo o canvas #game 800x500."`;
   const user = [
     `operation_id: ${opId}`,
     `task_id: ${task.id}`,
@@ -340,30 +351,42 @@ function validateCheckpoint(
   if (!CHECKPOINT_STATUSES.includes(normalizedStatus)) {
     return fail(`status do checkpoint inválido (“${typeof cp.status === 'string' ? cp.status : 'ausente'}” — use ready_for_validation).`);
   }
-  if (!isNonEmptyString(cp.approach_strategy, 1000)) {
-    return fail('approach_strategy inválida (muito curta ou ausente).');
+  // Modelos menores às vezes omitem campos frouxos do checkpoint (ex.:
+  // approach_strategy vazia) — o mesmo problema que o validatePlan já
+  // resolve normalizando em vez de rejeitar. Normaliza o recuperável;
+  // só o irrecuperável rejeita (ids/epoch errados, modified_files vazio,
+  // from_version divergente).
+  const approachStrategy = isNonEmptyString(cp.approach_strategy, 1000)
+    ? (cp.approach_strategy as string).trim()
+    : isNonEmptyString(task.description, 1000)
+      ? (task.description as string).trim()
+      : task.title;
+  const completed = (Array.isArray(cp.completed) ? cp.completed : []).filter(
+    (c): c is string => typeof c === 'string'
+  );
+  const remaining = (Array.isArray(cp.remaining) ? cp.remaining : []).filter(
+    (c): c is string => typeof c === 'string'
+  );
+  const risks = (Array.isArray(cp.risks) ? cp.risks : [])
+    .filter((r): r is string => typeof r === 'string')
+    .slice(0, 3);
+  const currentState = isRecord(cp.current_state) ? cp.current_state : {};
+  const isRunnable =
+    typeof currentState.is_runnable === 'boolean' ? currentState.is_runnable : false;
+  let instructionsForSuccessor = isNonEmptyString(cp.instructions_for_successor, 2000)
+    ? (cp.instructions_for_successor as string).trim()
+    : '';
+  if (instructionsForSuccessor.length < 15) {
+    instructionsForSuccessor = `Continuar a tarefa "${task.title}": ${approachStrategy}`.slice(0, 2000);
   }
-  if (!Array.isArray(cp.completed) || !cp.completed.every((c) => typeof c === 'string')) {
-    return fail('completed inválido.');
-  }
-  if (!Array.isArray(cp.remaining) || !cp.remaining.every((c) => typeof c === 'string')) {
-    return fail('remaining inválido.');
+  if (instructionsForSuccessor.length < 15) {
+    instructionsForSuccessor = 'Continuar a tarefa seguindo o contrato e os critérios de aceitação.';
   }
   if (!Array.isArray(cp.modified_files) || cp.modified_files.length === 0) {
     return fail('modified_files vazio — o turno precisa mudar ao menos um arquivo.');
   }
   if (cp.modified_files.length > MAX_MODIFIED_FILES) {
     return fail(`modified_files com ${cp.modified_files.length} arquivos (máximo ${MAX_MODIFIED_FILES}).`);
-  }
-  if (!isRecord(cp.current_state) || typeof cp.current_state.is_runnable !== 'boolean') {
-    return fail('current_state inválido.');
-  }
-  if (!isRecord(cp.test_result)) return fail('test_result inválido.');
-  if (!Array.isArray(cp.risks) || cp.risks.length > 3 || !cp.risks.every((r) => typeof r === 'string')) {
-    return fail('risks inválido (máximo 3).');
-  }
-  if (!isNonEmptyString(cp.instructions_for_successor, 2000) || (cp.instructions_for_successor as string).trim().length < 15) {
-    return fail('instructions_for_successor muito curta (mínimo 15 caracteres).');
   }
   const filesByPath = new Map<string, { path: string; action: string; content: string }>();
   let totalContent = 0;
@@ -434,9 +457,9 @@ function validateCheckpoint(
     agent_id: agentId,
     lease_epoch: nextEpoch,
     status: 'ready_for_validation',
-    approach_strategy: (cp.approach_strategy as string).trim(),
-    completed: cp.completed as string[],
-    remaining: cp.remaining as string[],
+    approach_strategy: approachStrategy,
+    completed,
+    remaining,
     modified_files: (cp.modified_files as unknown[]).map((m) => {
       const r = m as Record<string, unknown>;
       return {
@@ -448,14 +471,12 @@ function validateCheckpoint(
       };
     }),
     current_state: {
-      is_runnable: (cp.current_state as Record<string, unknown>).is_runnable as boolean,
-      exposed_debug_globals: Array.isArray(
-        (cp.current_state as Record<string, unknown>).exposed_debug_globals
-      )
-        ? ((cp.current_state as Record<string, unknown>).exposed_debug_globals as string[])
+      is_runnable: isRunnable,
+      exposed_debug_globals: Array.isArray(currentState.exposed_debug_globals)
+        ? (currentState.exposed_debug_globals as string[])
         : ['window.__GAME_DEBUG__'],
-      active_contracts: isRecord((cp.current_state as Record<string, unknown>).active_contracts)
-        ? ((cp.current_state as Record<string, unknown>).active_contracts as Record<string, string>)
+      active_contracts: isRecord(currentState.active_contracts)
+        ? (currentState.active_contracts as Record<string, string>)
         : task.interfaceContract,
     },
     // O teste REAL ainda não rodou: o harness do navegador decide.
@@ -475,8 +496,8 @@ function validateCheckpoint(
       fps_measured: null,
       logs: ['[HARNESS] Aguardando execução no navegador (aba Preview).'],
     },
-    risks: cp.risks as string[],
-    instructions_for_successor: (cp.instructions_for_successor as string).trim(),
+    risks,
+    instructions_for_successor: instructionsForSuccessor,
   };
   return { ok: true, value: { payload, files: validatedFiles } };
 }
@@ -606,6 +627,12 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
     });
   } catch (error) {
     const code = errorCodeOf(error);
+    // O corpo do erro do provedor (primeiros ~500 caracteres, já capturados
+    // pelo adapter em error.message) vai para a Equipe: um HTTP 400 sem
+    // causa registrada não se diagnostica — o turno some sem explicação.
+    const providerDetail =
+      error instanceof Error && error.message ? error.message.slice(0, 500) : '';
+    const detailSuffix = providerDetail ? ` Detalhe do provedor: ${providerDetail}` : '';
     await recordUsageEvent(supabase, {
       ownerId,
       agentId: row.id,
@@ -695,14 +722,14 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
       state: nextState,
       message: is429
         ? `${row.displayName} bateu no limite (429) e passou o bastão para ${successor?.displayName ?? 'a fila'}. Toque em Executar para continuar.`
-        : `${row.displayName} falhou: ${translateErrorCode(code)}${persistent ? ' Ele foi pausado automaticamente — reative na aba APIs depois de resolver.' : ''} ${successor ? `${successor.displayName} assumiu — toque em Executar para continuar.` : 'Nenhum outro agente disponível.'}`,
+        : `${row.displayName} falhou: ${translateErrorCode(code)}${detailSuffix}${persistent ? ' Ele foi pausado automaticamente — reative na aba APIs depois de resolver.' : ''} ${successor ? `${successor.displayName} assumiu — toque em Executar para continuar.` : 'Nenhum outro agente disponível.'}`,
       equipe: [
         {
           agentId: row.id,
           authorName: row.displayName,
           content: is429
             ? `${row.displayName} caiu por limite (429) na tarefa “${nextTask.title}” e passou o bastão para ${successor?.displayName ?? 'a fila de espera'}. Nada foi perdido.`
-            : `${row.displayName} falhou na tarefa “${nextTask.title}”: ${translateErrorCode(code)}${persistent ? ' Ele foi pausado automaticamente.' : ''} ${successor ? `${successor.displayName} assume no próximo turno.` : 'Sem sucessor disponível.'}`,
+            : `${row.displayName} falhou na tarefa “${nextTask.title}”: ${translateErrorCode(code)}${detailSuffix}${persistent ? ' Ele foi pausado automaticamente.' : ''} ${successor ? `${successor.displayName} assume no próximo turno.` : 'Sem sucessor disponível.'}`,
           tag: 'bastao',
         },
       ],

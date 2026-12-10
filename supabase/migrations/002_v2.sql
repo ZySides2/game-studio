@@ -31,7 +31,7 @@ create table if not exists public.usage_events (
   provider_kind text not null,
   model_name text not null,
   project_id uuid references public.studio_projects(id) on delete set null,
-  kind text not null check (kind in ('papo','pedido','equipe','planejador','turno','teste')),
+  kind text not null check (kind in ('papo','pedido','equipe','planejador','turno','teste','revisao')),
   input_tokens integer not null default 0,
   output_tokens integer not null default 0,
   cost_usd numeric,

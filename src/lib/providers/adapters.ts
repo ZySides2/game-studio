@@ -336,6 +336,34 @@ async function callGoogle(agent: AgentConfig, input: InvokeInput): Promise<Invok
   };
 }
 
+/**
+ * Structured outputs do Groq (console.groq.com/docs/structured-outputs):
+ * gpt-oss-20b/120b e qwen3.8-27b aceitam response_format json_schema com
+ * strict:false. O modo strict:true exige schema restrito (todos os campos
+ * em required e additionalProperties:false), que os nossos schemas não
+ * cumprem — por isso strict:false. Outros provedores OpenAI-compatíveis
+ * continuam com json_object, o modo universal; mandar json_schema para
+ * eles quebraria as chamadas.
+ */
+function groqStructuredOutput(
+  agent: AgentConfig,
+  schema: unknown
+):
+  | { type: 'json_schema'; json_schema: { name: string; strict: boolean; schema: unknown } }
+  | { type: 'json_object' } {
+  const base = (agent.baseUrl ?? '').toLowerCase();
+  const model = agent.modelName.toLowerCase();
+  const isGroq = base.includes('groq.com');
+  const supportsSchema = model.includes('gpt-oss') || model.includes('qwen3.8');
+  if (isGroq && supportsSchema) {
+    return {
+      type: 'json_schema',
+      json_schema: { name: 'response', strict: false, schema },
+    };
+  }
+  return { type: 'json_object' };
+}
+
 async function callOpenAiCompatible(
   agent: AgentConfig,
   input: InvokeInput
@@ -358,7 +386,7 @@ async function callOpenAiCompatible(
       body: JSON.stringify({
         model: agent.modelName,
         ...(input.maxOutputTokens ? { max_tokens: input.maxOutputTokens } : {}),
-        ...(input.jsonSchema ? { response_format: { type: 'json_object' } } : {}),
+        ...(input.jsonSchema ? { response_format: groqStructuredOutput(agent, input.jsonSchema) } : {}),
         messages,
       }),
     });
