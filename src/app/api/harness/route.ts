@@ -1,0 +1,148 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getUserClient } from '@/lib/auth/server';
+import { runOnProject } from '@/lib/projects/store';
+import { decideHarness, type HarnessFailureSource } from '@/lib/live/harness';
+import { insertProjectMessage } from '@/lib/chat/project';
+import type { EquipeTag } from '@/lib/chat/project';
+
+/**
+ * POST /api/harness — o servidor decide aprovar/reprovar o turno a partir
+ * do relatório que o cliente roda no iframe sandbox após cada turno.
+ * Não chama modelo (sem maxDuration). A capa só é gravada quando aprovado.
+ */
+const FAILURE_SOURCES: HarnessFailureSource[] = [
+  'none',
+  'game_runtime',
+  'game_assertion',
+  'harness_error',
+];
+
+interface HarnessBody {
+  projectId?: unknown;
+  checkpointId?: unknown;
+  operationId?: unknown;
+  nonce?: unknown;
+  passed?: unknown;
+  failureSource?: unknown;
+  fps?: unknown;
+  logs?: unknown;
+  inputResponsive?: unknown;
+  inputDetail?: unknown;
+  coverDataUrl?: unknown;
+}
+
+interface EquipeMsg {
+  agentId: string | null;
+  authorName: string;
+  content: string;
+  tag: EquipeTag;
+}
+
+export async function POST(req: NextRequest) {
+  const ctx = await getUserClient();
+  if (!ctx) return NextResponse.json({ error: 'Faça login para continuar.' }, { status: 401 });
+
+  let body: HarnessBody;
+  try {
+    body = (await req.json()) as HarnessBody;
+  } catch {
+    return NextResponse.json({ error: 'Corpo da requisição inválido.' }, { status: 400 });
+  }
+  const projectId = typeof body.projectId === 'string' ? body.projectId : '';
+  const checkpointId = typeof body.checkpointId === 'string' ? body.checkpointId : '';
+  if (!projectId || !checkpointId) {
+    return NextResponse.json(
+      { error: 'projectId e checkpointId são obrigatórios.' },
+      { status: 400 }
+    );
+  }
+  if (typeof body.passed !== 'boolean') {
+    return NextResponse.json({ error: 'passed é obrigatório.' }, { status: 400 });
+  }
+  const failureSource: HarnessFailureSource =
+    typeof body.failureSource === 'string' &&
+    (FAILURE_SOURCES as string[]).includes(body.failureSource)
+      ? (body.failureSource as HarnessFailureSource)
+      : body.passed
+        ? 'none'
+        : 'game_assertion';
+  const logs = Array.isArray(body.logs)
+    ? body.logs.filter((l): l is string => typeof l === 'string').slice(0, 20)
+    : [];
+  const fps =
+    typeof body.fps === 'number' && Number.isFinite(body.fps) ? Math.round(body.fps) : null;
+
+  const res = await runOnProject(projectId, async (state) => {
+    const decision = decideHarness(state, {
+      checkpointId,
+      operationId: typeof body.operationId === 'string' ? body.operationId : null,
+      nonce: typeof body.nonce === 'string' ? body.nonce : null,
+      passed: body.passed as boolean,
+      failureSource,
+      fps,
+      logs,
+      inputResponsive:
+        typeof body.inputResponsive === 'boolean' ? body.inputResponsive : undefined,
+      inputDetail: typeof body.inputDetail === 'string' ? body.inputDetail : null,
+      coverDataUrl: typeof body.coverDataUrl === 'string' ? body.coverDataUrl : null,
+    });
+    return NextResponse.json({
+      state: decision.state,
+      message: decision.message,
+      equipe: decision.equipe,
+      pedidos: decision.pedidos,
+      retry: decision.retry,
+      coverDataUrl: decision.coverDataUrl,
+    });
+  });
+
+  if (!res.ok) return res;
+
+  let data: {
+    message?: string;
+    equipe?: EquipeMsg[];
+    pedidos?: string | null;
+    retry?: boolean;
+    coverDataUrl?: string | null;
+  };
+  try {
+    data = (await res.clone().json()) as typeof data;
+  } catch {
+    return res;
+  }
+
+  // Mensagens da Equipe / Pedidos e capa só depois do estado salvo.
+  try {
+    for (const m of data.equipe ?? []) {
+      await insertProjectMessage(ctx.supabase, ctx.user.id, projectId, 'equipe', {
+        authorType: m.agentId ? 'agent' : 'system',
+        agentId: m.agentId,
+        authorName: m.authorName,
+        content: m.content,
+        meta: { tag: m.tag },
+      });
+    }
+    if (data.pedidos) {
+      await insertProjectMessage(ctx.supabase, ctx.user.id, projectId, 'pedidos', {
+        authorType: 'system',
+        authorName: 'Sistema',
+        content: data.pedidos,
+      });
+    }
+    if (data.coverDataUrl) {
+      const { error } = await ctx.supabase
+        .from('studio_projects')
+        .update({ cover_data_url: data.coverDataUrl })
+        .eq('id', projectId);
+      if (error) console.error('[harness] falha ao gravar capa:', error.message);
+    }
+  } catch (error) {
+    console.error('[harness] falha ao gravar mensagens/capa:', error instanceof Error ? error.message : error);
+  }
+
+  return NextResponse.json({
+    ok: true,
+    message: data.message,
+    retry: data.retry ?? false,
+  });
+}

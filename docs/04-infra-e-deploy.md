@@ -1,6 +1,6 @@
 # Infraestrutura (sem segredos)
 
-Atualizado em 10/12/2026 (Fases 1, 2 e 3 do briefing v2 concluídas).
+Atualizado em 10/12/2026 (Fases 1, 2, 3 e 4 do briefing v2 concluídas).
 
 ## GitHub
 - Repositório: `ZySides2/game-studio`, branch `main`.
@@ -14,7 +14,7 @@ Atualizado em 10/12/2026 (Fases 1, 2 e 3 do briefing v2 concluídas).
 - Variáveis de ambiente do projeto de produção (valores NÃO estão neste pacote):
   - `SUPABASE_URL` e `SUPABASE_PUBLISHABLE_KEY` — lidas em `next.config.mjs` (`env`) e expostas ao navegador como `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY`. (O usuário não conseguiu criar variáveis com prefixo `NEXT_PUBLIC_` na interface da Vercel; o código aceita os dois nomes.)
   - `ALLOWED_EMAILS` — e-mails autorizados (minúsculas, separados por vírgula).
-  - `STUDIO_RUNTIME_MODE=demo` (trocar para `live` só quando houver chaves e o turno live estiver pronto, Fase 4).
+  - `STUDIO_RUNTIME_MODE=demo` (trocar para `live` quando a Fase 4 estiver validada: o turno live já usa os agentes de `ai_agents` cadastrados e testados. Passo da usuária, no celular: Vercel → projeto `game-studio-zuub` → Settings → Environment Variables → `STUDIO_RUNTIME_MODE` = `live` → Save → Deployments → Redeploy. Sem agentes cadastrados, o modo live mostra um cartão pedindo para cadastrar a primeira API.)
   - `KEYS_ENCRYPTION_SECRET` — segredo de 32 bytes em base64 para cifrar as chaves de API cadastradas. Gerado em 10/12/2026 e entregue à usuária para cadastrar na Vercel (Fase 2); sem ele, o cadastro e o teste de chaves ficam desativados com aviso na tela. Se for perdido ou trocado, as chaves cadastradas deixam de funcionar.
 - Chaves de provedores: cadastradas em `/apis` desde a Fase 2. Estado em 10/12/2026: **Groq (`openai/gpt-oss-120b`) validado** — teste retornou OK (primeiro agente funcionando de verdade); **Gemini (`gemini-3.7-flash`) cadastrado**, teste devolveu HTTP 503 “high demand” (sobrecarga temporária do Google, tentar de novo depois); **Claude (`claude-sonnet-5-5`) cadastrado**, mas a conta da Anthropic está sem créditos (HTTP 400 “credit balance is too low” — precisa comprar créditos em console.anthropic.com → Plans & Billing).
 

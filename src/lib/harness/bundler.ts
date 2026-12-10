@@ -43,20 +43,72 @@ export function buildSandboxedPreviewHtml(files: ProjectFile[], nonce: string): 
     });
   };
 
-  function sendReport(passed, failureSource, logs) {
+  function sendReport(passed, failureSource, logs, extra) {
     const elapsedSec = Math.max(0.1, (performance.now() - startTime) / 1000);
     const fps = Math.round(frameCount / elapsedSec);
     window.parent.postMessage({
       type: 'HARNESS_REPORT',
       nonce: NONCE,
-      payload: {
+      payload: Object.assign({
         executed: true,
         passed: passed,
         failure_source: failureSource,
         fps_measured: fps,
         logs: logs
-      }
+      }, extra || {})
     }, '*');
+  }
+
+  // Amostra de pixels (grade 8x5) para detectar mudança visual.
+  function snapshotPixels() {
+    try {
+      const canvas = document.querySelector('canvas');
+      if (!canvas) return '';
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return '';
+      let sum = 0;
+      const w = canvas.width, h = canvas.height;
+      for (let gx = 0; gx < 8; gx++) {
+        for (let gy = 0; gy < 5; gy++) {
+          const d = ctx.getImageData(Math.floor((gx + 0.5) * w / 8), Math.floor((gy + 0.5) * h / 5), 1, 1).data;
+          sum += d[0] + d[1] + d[2];
+        }
+      }
+      return String(sum);
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function snapshotDebug() {
+    try {
+      return JSON.stringify(window.__GAME_DEBUG__ || null).slice(0, 2000);
+    } catch (err) {
+      return '';
+    }
+  }
+
+  // Capa: miniatura JPEG 320x180 do canvas (alvo < 60 KB).
+  function captureCover() {
+    try {
+      const canvas = document.querySelector('canvas');
+      if (!canvas) return null;
+      const off = document.createElement('canvas');
+      off.width = 320;
+      off.height = 180;
+      const octx = off.getContext('2d');
+      if (!octx) return null;
+      const sRatio = canvas.width / canvas.height;
+      const tRatio = 320 / 180;
+      let sw = canvas.width, sh = canvas.height, sx = 0, sy = 0;
+      if (sRatio > tRatio) { sw = canvas.height * tRatio; sx = (canvas.width - sw) / 2; }
+      else { sh = canvas.width / tRatio; sy = (canvas.height - sh) / 2; }
+      octx.drawImage(canvas, sx, sy, sw, sh, 0, 0, 320, 180);
+      const url = off.toDataURL('image/jpeg', 0.6);
+      return url.length <= 200000 ? url : null;
+    } catch (err) {
+      return null;
+    }
   }
 
   // Carrega os ES Modules virtuais via Blob URLs sem precisar de servidor externo
@@ -105,11 +157,35 @@ export function buildSandboxedPreviewHtml(files: ProjectFile[], nonce: string): 
       document.body.appendChild(s);
     }
 
-    // Teste de fumaça de teclado após 400ms
+    // Teste de input com verificação de efeito: captura estado + pixels,
+    // segura ArrowDown/'s', espera 350ms e compara. Sem mudança, o jogo
+    // não respondeu às teclas.
+    let inputResponsive = null;
+    let inputDetail = '';
     setTimeout(function() {
       try {
+        var beforeDebug = snapshotDebug();
+        var beforePixels = snapshotPixels();
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown' }));
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', code: 'KeyS' }));
+        setTimeout(function() {
+          try {
+            var afterDebug = snapshotDebug();
+            var afterPixels = snapshotPixels();
+            window.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowDown', code: 'ArrowDown' }));
+            window.dispatchEvent(new KeyboardEvent('keyup', { key: 's', code: 'KeyS' }));
+            var debugChanged = beforeDebug !== '' && beforeDebug !== afterDebug;
+            var pixelsChanged = beforePixels !== '' && beforePixels !== afterPixels;
+            inputResponsive = debugChanged || pixelsChanged;
+            inputDetail = debugChanged
+              ? 'estado mudou após ArrowDown'
+              : pixelsChanged
+                ? 'pixels mudaram após ArrowDown'
+                : 'sem mudança de estado nem de pixels após as teclas';
+          } catch (err) {
+            runtimeErrors.push('Erro ao verificar input: ' + err.message);
+          }
+        }, 350);
       } catch (err) {
         runtimeErrors.push('Erro ao simular input: ' + err.message);
       }
@@ -119,28 +195,38 @@ export function buildSandboxedPreviewHtml(files: ProjectFile[], nonce: string): 
     setTimeout(function() {
       const logs = [];
       const canvas = document.querySelector('canvas');
+      const extra = {
+        input_responsive: inputResponsive,
+        input_detail: inputDetail,
+        cover_data_url: captureCover(),
+      };
 
       if (runtimeErrors.length > 0) {
         logs.push('[HARNESS VETO] Erros de runtime: ' + runtimeErrors.join(' | '));
-        sendReport(false, 'game_runtime', logs);
+        sendReport(false, 'game_runtime', logs, extra);
         return;
       }
 
       if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
         logs.push('[HARNESS VETO] Canvas ausente ou com dimensões inválidas');
-        sendReport(false, 'game_assertion', logs);
+        sendReport(false, 'game_assertion', logs, extra);
         return;
       }
 
       if (frameCount < 15) {
         logs.push('[HARNESS VETO] Game loop lento ou travado (' + frameCount + ' frames)');
-        sendReport(false, 'game_assertion', logs);
+        sendReport(false, 'game_assertion', logs, extra);
         return;
       }
 
       logs.push('[HARNESS OK] Boot limpo, zero erros no console');
       logs.push('[HARNESS OK] Canvas ' + canvas.width + 'x' + canvas.height + ' ativo (' + frameCount + ' frames)');
-      sendReport(true, 'none', logs);
+      if (inputResponsive === false) {
+        logs.push('[HARNESS AVISO] Input sem resposta: ' + inputDetail);
+      } else if (inputResponsive === true) {
+        logs.push('[HARNESS OK] Input respondeu: ' + inputDetail);
+      }
+      sendReport(true, 'none', logs, extra);
     }, 1400);
   });
 })();

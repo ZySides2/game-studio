@@ -1,6 +1,6 @@
 # Roadmap — próximos passos em ordem
 
-Atualizado em 10/12/2026 (Fases 1, 2 e 3 do briefing v2 concluídas). O briefing v2 **substitui** este roadmap onde divergir; as fases abaixo são as do briefing, seção 10.
+Atualizado em 10/12/2026 (Fases 1, 2, 3 e 4 do briefing v2 concluídas). O briefing v2 **substitui** este roadmap onde divergir; as fases abaixo são as do briefing, seção 10.
 
 Legenda: [feito], [a fazer]
 
@@ -31,21 +31,23 @@ Legenda: [feito], [a fazer]
 - `/uso` completo: rota `GET /api/usage?range=today|7d|30d|all` (conta em `src/lib/usage/stats.ts`, usada pela rota e pela página), chips de período, % por tokens (alternância para custo), ranking, orçamento diário com status, erros 429, mini-gráfico de 7 dias, “trabalhando agora” (último evento ok nos últimos 10 min).
 - Validação: conversa com a IA, abre Uso e vê os % mudarem. Typecheck e build passam localmente.
 
-## Fase 4 — Equipe e Pedidos de verdade [a fazer]
-- Planejador (pedido → DAG de tarefas validado por schema; qualquer agente pode planejar).
-- Turno live com agentes de `ai_agents`, resposta em JSON com checkpoint v2, validação e gravação.
-- `POST /api/harness` (o servidor decide aprovar/reprovar; falha do jogo soma `attempt_count`, falha do harness soma `harnessFailureCount`, limite 2).
-- Capa por screenshot do preview (`cover_data_url`).
-- Chats Pedidos e Equipe de verdade; orçamento diário vindo de `usage_events`; passagem de bastão real. Só então `STUDIO_RUNTIME_MODE=live`.
-- Validação: pede “faça um Pong simples”; acompanha no chat Equipe a divisão do trabalho; vê o preview funcionando e a capa aparecer.
+## Fase 4 — Equipe e Pedidos de verdade [feito]
+- Planejador (`src/lib/live/planner.ts` + `POST /api/plan` e `POST /api/pedidos`): pedido → DAG de tarefas validado por schema (fatias verticais jogáveis, `depends_on`, `interface_contract`, critérios de aceitação, ≤ ~200 linhas por tarefa); qualquer agente pode planejar; resumo no chat de Pedidos.
+- Turno live com agentes de `ai_agents` (`src/lib/live/turn.ts` + `POST /api/turn`): resposta em JSON com checkpoint v2, validação por schema e `from_version`, gravação via `runOnProject`, `usage_events` com `kind = 'turno'` e tokens reais; 429 grava `cooldown_until` e passa o bastão com a nota do antecessor.
+- `POST /api/harness` (`src/lib/live/harness.ts`): o servidor decide aprovar/reprovar; falha do jogo soma `attempt_count` (2ª exige outra estratégia, 3ª pausa e chama a usuária), falha do harness soma `harnessFailureCount` (limite 2, sem punir o agente).
+- Capa por screenshot do preview (`cover_data_url`, JPEG 320×180, < 60 KB) enviada junto do relatório do harness.
+- Chats Pedidos e Equipe de verdade (`PedidosChat`, `EquipeChat`); orçamento diário vindo de `usage_events`; passagem de bastão real. **Nenhuma migração nova**: `chat_messages` e `usage_events` já cobriam os canais/kinds da Fase 4.
+- **Pendente para ligar o live:** trocar `STUDIO_RUNTIME_MODE` para `live` no projeto `game-studio-zuub` na Vercel e republicar (passo da usuária; ver docs/04).
+- **Pendente (opcional, fora do núcleo):** rodada de revisão/debate (seção 7 do briefing: outro agente lista 3 riscos, máx. 2 rodadas). Não implementada na Fase 4 para não arriscar o núcleo; o checkpoint já traz `risks` (máx. 3) e a Equipe já mostra os riscos de cada turno.
+- Validação: pede “faça um Pong simples”; acompanha no chat Equipe a divisão do trabalho; vê o preview funcionando e a capa aparecer. Typecheck e build passam localmente.
 
 ## Itens do roadmap antigo (mapeados para as fases)
 - Planejador → Fase 4.
 - Turno live com um provedor (Gemini) → Fases 2 + 4.
 - `/api/harness` → Fase 4.
 - Atualizar `PRICING_PER_1M` e nomes de modelos → Fase 2 (não hardcodar nomes nem preços; conferir na documentação atual de cada provedor).
-- Teste de fumaça de input mais forte no harness → Fase 4.
-- Contagem regressiva e estado de “expediente” dos agentes na UI; orçamento por tarefa; limite de rodadas de debate → Fases 3–4.
+- Teste de fumaça de input mais forte no harness → Fase 4 (estado `__GAME_DEBUG__` + pixels após teclas, com veto só quando os critérios da tarefa exigem input).
+- Contagem regressiva e estado de “expediente” dos agentes na UI; orçamento por tarefa; limite de rodadas de debate → Fases 3–4 (debate registrado como pendente opcional na Fase 4; o resto continua pendente).
 - Migrar do JSON único para o schema relacional + RPCs com fencing token (`schema_v2.sql`, `rpcs_v2.sql`) se houver concorrência real → depois da Fase 4.
 - Debate/coordenador temporário; Asset Pipeline de spritesheets com manifesto e aprovação visual; memória técnica por projeto → depois da Fase 4.
 - Limpeza: apagar o projeto duplicado `game-studio` na Vercel; avaliar aposentar o repositório de dois nomes de variáveis → quando o usuário confirmar.

@@ -5,6 +5,8 @@ import Link from 'next/link';
 import { StudioProjectState } from '@/lib/types';
 import { createInitialDemoState } from '@/lib/demo-seed';
 import { GamePreviewSandbox } from '@/components/GamePreviewSandbox';
+import { PedidosChat } from '@/components/PedidosChat';
+import { EquipeChat } from '@/components/EquipeChat';
 import { agentColor } from '@/lib/agents/colors';
 import {
   Play,
@@ -20,7 +22,6 @@ import {
   DollarSign,
   MessagesSquare,
   Users,
-  Sparkles,
 } from 'lucide-react';
 
 type MobileTab = 'preview' | 'pedidos' | 'equipe' | 'tasks' | 'files';
@@ -29,20 +30,50 @@ interface StudioDashboardProps {
   /** Quando existe, o projeto está salvo no Supabase e o servidor guarda o estado. */
   projectId?: string;
   initialState?: StudioProjectState;
+  runtimeMode?: 'demo' | 'live';
+  /** true quando há ao menos um agente cadastrado em `ai_agents`. */
+  hasAgents?: boolean;
 }
 
-export function StudioDashboard({ projectId, initialState }: StudioDashboardProps) {
+export function StudioDashboard({
+  projectId,
+  initialState,
+  runtimeMode = 'demo',
+  hasAgents = false,
+}: StudioDashboardProps) {
   const [state, setState] = useState<StudioProjectState>(
     () => initialState ?? createInitialDemoState()
   );
   const [activeTab, setActiveTab] = useState<MobileTab>('preview');
   const [selectedFilePath, setSelectedFilePath] = useState<string>('src/main.js');
   const [loading, setLoading] = useState(false);
+  const [chatRefresh, setChatRefresh] = useState(0);
   const [banner, setBanner] = useState<string | null>(
     projectId
-      ? 'Projeto salvo. Cada turno é gravado no banco: pode fechar e voltar depois. (Modo demo: o jogo ainda é o Pong de exemplo.)'
+      ? runtimeMode === 'live'
+        ? 'Projeto salvo. Cada turno é gravado no banco: pode fechar e voltar depois. (Modo live: as IAs cadastradas constroem o jogo.)'
+        : 'Projeto salvo. Cada turno é gravado no banco: pode fechar e voltar depois. (Modo demo: o jogo ainda é o Pong de exemplo.)'
       : 'Modo Demo ativo: execute turnos para ver Gemini, Claude e GPT construírem o Pong e alternarem sob erro 429.'
   );
+
+  // Tarefa aguardando o harness: o sandbox testa e o servidor decide.
+  const validatingTask = state.tasks.find((t) => t.status === 'validating');
+  const pendingHarness = validatingTask
+    ? (() => {
+        const checkpoint = [...state.checkpoints]
+          .reverse()
+          .find(
+            (c) => c.taskId === validatingTask.id && c.status === 'ready_for_validation'
+          );
+        return checkpoint
+          ? {
+              checkpointId: checkpoint.id,
+              taskId: validatingTask.id,
+              operationId: checkpoint.operationId,
+            }
+          : null;
+      })()
+    : null;
 
   async function reloadFromServer() {
     if (!projectId) return;
@@ -73,9 +104,22 @@ export function StudioDashboard({ projectId, initialState }: StudioDashboardProp
       if (data.message) {
         setBanner(data.message);
       }
+      if (projectId) setChatRefresh((k) => k + 1);
+      // Turno live aprovado pelo agente: o harness testa no Preview.
+      if (
+        data.state &&
+        (data.state.tasks as { status?: string }[]).some((t) => t.status === 'validating')
+      ) {
+        setActiveTab('preview');
+      }
     } finally {
       setLoading(false);
     }
+  }
+
+  async function handleHarnessDone() {
+    await reloadFromServer();
+    setChatRefresh((k) => k + 1);
   }
 
   async function handleRollback() {
@@ -264,23 +308,27 @@ export function StudioDashboard({ projectId, initialState }: StudioDashboardProp
               Executar Próximo Turno
             </button>
 
-            <button
-              disabled={loading || state.status === 'completed'}
-              onClick={() => triggerTurn('simulate_429')}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-danger/50 bg-danger/10 px-3 py-2.5 text-xs font-semibold text-danger hover:bg-danger/20 disabled:opacity-40"
-            >
-              <AlertOctagon className="h-4 w-4" />
-              Simular Erro 429
-            </button>
+            {runtimeMode === 'demo' && (
+              <>
+                <button
+                  disabled={loading || state.status === 'completed'}
+                  onClick={() => triggerTurn('simulate_429')}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-danger/50 bg-danger/10 px-3 py-2.5 text-xs font-semibold text-danger hover:bg-danger/20 disabled:opacity-40"
+                >
+                  <AlertOctagon className="h-4 w-4" />
+                  Simular Erro 429
+                </button>
 
-            <button
-              disabled={loading || state.status === 'completed'}
-              onClick={() => triggerTurn('simulate_85_handoff')}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-warn/50 bg-warn/10 px-3 py-2.5 text-xs font-semibold text-warn hover:bg-warn/20 disabled:opacity-40"
-            >
-              <BatteryWarning className="h-4 w-4" />
-              Passagem 85%
-            </button>
+                <button
+                  disabled={loading || state.status === 'completed'}
+                  onClick={() => triggerTurn('simulate_85_handoff')}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-warn/50 bg-warn/10 px-3 py-2.5 text-xs font-semibold text-warn hover:bg-warn/20 disabled:opacity-40"
+                >
+                  <BatteryWarning className="h-4 w-4" />
+                  Passagem 85%
+                </button>
+              </>
+            )}
 
             <button
               disabled={loading || state.checkpoints.length <= 1}
@@ -293,9 +341,24 @@ export function StudioDashboard({ projectId, initialState }: StudioDashboardProp
           </section>
         ) : (
           <section className="rounded-2xl border border-dashed border-line bg-surface/60 p-4 text-sm text-muted">
-            <span className="font-semibold text-ink">Nenhuma tarefa ainda.</span> Este jogo foi
-            criado só com o pedido. O planejador chega na Fase 4 e transforma o pedido em
-            tarefas para as IAs construírem.
+            <span className="font-semibold text-ink">Nenhuma tarefa ainda.</span> Faça um
+            pedido na aba Pedidos e o planejador transforma o pedido em tarefas para as
+            IAs construírem.
+          </section>
+        )}
+
+        {/* Sem agentes no modo live: guia para a aba APIs */}
+        {runtimeMode === 'live' && projectId && !hasAgents && (
+          <section className="rounded-2xl border border-accent/40 bg-accent/10 p-4 text-sm">
+            <span className="font-semibold text-ink">
+              Cadastre sua primeira API para começar.
+            </span>{' '}
+            <span className="text-muted">
+              Sem agentes cadastrados, as IAs não podem construir o jogo.
+            </span>{' '}
+            <Link href="/apis" className="font-semibold text-accent underline">
+              Ir para APIs
+            </Link>
           </section>
         )}
 
@@ -320,32 +383,36 @@ export function StudioDashboard({ projectId, initialState }: StudioDashboardProp
 
         {/* Conteúdo da Aba Selecionada */}
         {activeTab === 'preview' && (
-          <GamePreviewSandbox files={state.files} epoch={state.leaseEpoch} />
+          <GamePreviewSandbox
+            files={state.files}
+            epoch={state.leaseEpoch}
+            projectId={projectId}
+            pendingHarness={pendingHarness}
+            onHarnessDone={handleHarnessDone}
+          />
         )}
 
         {activeTab === 'pedidos' && (
-          <section className="rounded-2xl border border-line bg-surface/80 p-5">
-            <div className="flex items-center gap-2 text-neon-cyan">
-              <Sparkles className="h-5 w-5" />
-              <h2 className="text-base font-semibold">Pedidos — em breve</h2>
-            </div>
-            <p className="mt-3 text-sm leading-relaxed text-muted">
-              Os pedidos chegam na Fase 4. Aqui você vai pedir mudanças e adições neste jogo,
-              como num chat normal, e acompanhar o andamento de cada pedido.
-            </p>
+          <section className="rounded-2xl border border-line bg-surface/80 p-4">
+            {projectId ? (
+              <PedidosChat projectId={projectId} refreshKey={chatRefresh} />
+            ) : (
+              <p className="text-sm text-muted">
+                Os pedidos só existem em projetos salvos. Crie o jogo pela biblioteca.
+              </p>
+            )}
           </section>
         )}
 
         {activeTab === 'equipe' && (
-          <section className="rounded-2xl border border-line bg-surface/80 p-5">
-            <div className="flex items-center gap-2 text-neon-cyan">
-              <Users className="h-5 w-5" />
-              <h2 className="text-base font-semibold">Equipe — em breve</h2>
-            </div>
-            <p className="mt-3 text-sm leading-relaxed text-muted">
-              O chat da equipe chega na Fase 4. Aqui as IAs conversam entre si sobre este jogo
-              — quem assumiu cada tarefa, passagens de bastão e riscos — e você só lê.
-            </p>
+          <section className="rounded-2xl border border-line bg-surface/80 p-4">
+            {projectId ? (
+              <EquipeChat projectId={projectId} refreshKey={chatRefresh} />
+            ) : (
+              <p className="text-sm text-muted">
+                A equipe só existe em projetos salvos. Crie o jogo pela biblioteca.
+              </p>
+            )}
           </section>
         )}
 
@@ -353,7 +420,7 @@ export function StudioDashboard({ projectId, initialState }: StudioDashboardProp
           <section className="space-y-2.5">
             {state.tasks.length === 0 && (
               <p className="rounded-2xl border border-dashed border-line bg-surface/60 p-4 text-sm text-muted">
-                Nenhuma tarefa ainda. O planejador chega na Fase 4.
+                Nenhuma tarefa ainda. Faça um pedido na aba Pedidos.
               </p>
             )}
             {state.tasks.map((task) => (

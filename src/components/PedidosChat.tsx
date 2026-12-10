@@ -1,0 +1,175 @@
+import { useEffect, useRef, useState } from 'react';
+import { Send, Loader2, User, Bot } from 'lucide-react';
+import type { ProjectMessageRow } from '@/lib/chat/project';
+
+interface Props {
+  projectId: string;
+  /** Bumps quando o turno/planejador muda o estado, para recarregar. */
+  refreshKey?: number;
+}
+
+export function PedidosChat({ projectId, refreshKey }: Props) {
+  const [messages, setMessages] = useState<ProjectMessageRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      try {
+        const res = await fetch(`/api/pedidos?projectId=${encodeURIComponent(projectId)}`);
+        const data = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        if (!res.ok) {
+          setError((data as { error?: string }).error ?? 'Não consegui carregar os pedidos.');
+          return;
+        }
+        setMessages((data.messages ?? []) as ProjectMessageRow[]);
+        setError(null);
+      } catch {
+        if (!cancelled) setError('Sem conexão. Tente recarregar.');
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, refreshKey]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages.length]);
+
+  async function send() {
+    const content = draft.trim();
+    if (!content || sending) return;
+    setSending(true);
+    setSendError(null);
+    setDraft('');
+    // Mensagem otimista da usuária enquanto o planejador trabalha.
+    const optimistic: ProjectMessageRow = {
+      id: `local-${Date.now()}`,
+      authorType: 'user',
+      agentId: null,
+      authorName: 'Você',
+      content,
+      createdAt: new Date().toISOString(),
+      meta: {},
+      providerKind: null,
+    };
+    setMessages((m) => [...m, optimistic]);
+    try {
+      const res = await fetch('/api/pedidos', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ projectId, content }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSendError((data as { error?: string }).error ?? 'Não consegui planejar este pedido.');
+        return;
+      }
+      // Recarrega para trazer o resumo do planejador no chat.
+      const reload = await fetch(`/api/pedidos?projectId=${encodeURIComponent(projectId)}`);
+      const reloaded = await reload.json().catch(() => ({}));
+      if (reload.ok) setMessages((reloaded.messages ?? []) as ProjectMessageRow[]);
+    } catch {
+      setSendError('Sem conexão. Tente de novo.');
+    } finally {
+      setSending(false);
+    }
+  }
+
+  if (loading) {
+    return (
+      <div className="py-10 text-center text-sm text-muted">Carregando pedidos…</div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-0 flex-col">
+      {error && (
+        <div className="mb-3 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
+          {error}
+        </div>
+      )}
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pb-2">
+        {messages.length === 0 && (
+          <p className="rounded-lg border border-dashed border-line px-3 py-4 text-center text-sm text-muted">
+            Nenhum pedido ainda. Descreva o jogo que você quer — por exemplo, “faça um
+            Pong simples” — e o planejador cria as tarefas.
+          </p>
+        )}
+        {messages.map((m) => {
+          const mine = m.authorType === 'user';
+          return (
+            <div key={m.id} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
+              <div
+                className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed ${
+                  mine
+                    ? 'rounded-br-sm bg-accent text-on-accent'
+                    : 'rounded-bl-sm border border-line bg-surface text-ink'
+                }`}
+              >
+                <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold opacity-80">
+                  {mine ? <User className="h-3 w-3" /> : <Bot className="h-3 w-3" />}
+                  {m.authorName}
+                  <span className="font-normal opacity-70">
+                    {new Date(m.createdAt).toLocaleTimeString('pt-BR', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                </div>
+                <p className="whitespace-pre-wrap">{m.content}</p>
+              </div>
+            </div>
+          );
+        })}
+        <div ref={bottomRef} />
+      </div>
+
+      {sending && (
+        <p className="flex items-center gap-1.5 py-2 text-xs text-muted">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          Planejador criando as tarefas…
+        </p>
+      )}
+      {sendError && (
+        <p className="py-1 text-xs text-danger">{sendError}</p>
+      )}
+
+      <div className="flex items-end gap-2 border-t border-line pt-3">
+        <textarea
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              void send();
+            }
+          }}
+          rows={2}
+          maxLength={2000}
+          placeholder="Descreva o jogo ou a mudança que você quer…"
+          className="min-h-[44px] flex-1 resize-none rounded-xl border border-line bg-surface px-3 py-2.5 text-sm text-ink placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-accent/60"
+        />
+        <button
+          type="button"
+          onClick={() => void send()}
+          disabled={sending || !draft.trim()}
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-accent text-on-accent disabled:opacity-40"
+          aria-label="Enviar pedido"
+        >
+          <Send className="h-4.5 w-4.5" />
+        </button>
+      </div>
+    </div>
+  );
+}

@@ -1,21 +1,38 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { StudioProjectState } from '@/lib/types';
-import { guardApi } from '@/lib/auth/server';
+import { guardApi, getUserClient } from '@/lib/auth/server';
 import { isGateActive } from '@/lib/auth/config';
 import { runOnProject } from '@/lib/projects/store';
 import { selectNextAvailableAgent, AgentContext } from '@/lib/state-machine/task-state-machine';
-import { invoke, RateLimitError, type AgentConfig } from '@/lib/providers/adapters';
+import {
+  attachTodayUsage,
+  listAgents,
+  todayUsageByAgent,
+  type AgentWithUsage,
+} from '@/lib/agents/store';
+import { insertProjectMessage, type EquipeTag } from '@/lib/chat/project';
+import { runLiveTurn, type EquipeOut } from '@/lib/live/turn';
 
 /**
  * Rota de execução de 1 turno de agente.
- * - Em STUDIO_RUNTIME_MODE=live com chaves configuradas: chama o provedor real (Anthropic/OpenAI/Google)
- *   exigindo retorno no JSON Schema v2.
- * - Em STUDIO_RUNTIME_MODE=demo (ou sem chaves): executa o passo determinístico real do Pong
- *   para validar toda a arquitetura no navegador/celular.
+ * - Em STUDIO_RUNTIME_MODE=live: turno real com os agentes de `ai_agents`
+ *   (nunca chaves de variáveis de ambiente) — checkpoint v2 validado e
+ *   tarefa em `validating` para o harness aprovar.
+ * - Em STUDIO_RUNTIME_MODE=demo (ou sem chaves): executa o passo
+ *   determinístico real do Pong para validar a arquitetura.
+ * Plano Hobby da Vercel: maxDuration 10.
  */
+export const maxDuration = 10;
+
 type TurnAction = 'run_next_turn' | 'simulate_429' | 'simulate_85_handoff';
 
-async function handleTurn(state: StudioProjectState, action: TurnAction) {
+interface LiveContext {
+  supabase: NonNullable<Awaited<ReturnType<typeof getUserClient>>>['supabase'];
+  ownerId: string;
+  agents: AgentWithUsage[];
+}
+
+async function handleTurn(state: StudioProjectState, action: TurnAction, live: LiveContext | null) {
   try {
 
     const now = new Date();
@@ -25,9 +42,54 @@ async function handleTurn(state: StudioProjectState, action: TurnAction) {
     });
 
     if (!nextTask) {
+      if (state.tasks.length === 0) {
+        return NextResponse.json({
+          state,
+          message:
+            'Nenhuma tarefa ainda. Faça um pedido no chat de Pedidos para o planejador criar as tarefas.',
+        });
+      }
+      const allDone = state.tasks.every((t) => t.status === 'completed');
       return NextResponse.json({
-        state: { ...state, status: 'completed', activeAgentId: null, activeTaskId: null },
-        message: 'Todas as tarefas do DAG foram concluídas!',
+        state: allDone
+          ? { ...state, status: 'completed', activeAgentId: null, activeTaskId: null }
+          : state,
+        message: allDone
+          ? 'Todas as tarefas do DAG foram concluídas!'
+          : 'Nenhuma tarefa elegível agora (dependências ou agentes indisponíveis).',
+      });
+    }
+
+    // Modo live (Fase 4): turno real com os agentes de `ai_agents`.
+    // Vai direto, sem passar pela seleção dos agentes antigos do estado.
+    const mode = process.env.STUDIO_RUNTIME_MODE ?? 'demo';
+    if (mode === 'live' && action === 'run_next_turn') {
+      if (!live) {
+        return NextResponse.json(
+          { error: 'Modo live sem projeto salvo. Abra o jogo pela biblioteca.' },
+          { status: 400 }
+        );
+      }
+      if (live.agents.length === 0) {
+        return NextResponse.json(
+          {
+            error:
+              'Nenhum agente cadastrado. Cadastre sua primeira API na aba APIs e teste a chave antes de rodar o turno.',
+          },
+          { status: 400 }
+        );
+      }
+      const result = await runLiveTurn({
+        supabase: live.supabase,
+        ownerId: live.ownerId,
+        state,
+        agents: live.agents,
+      });
+      return NextResponse.json({
+        state: result.state,
+        message: result.message,
+        equipe: result.equipe,
+        pedidos: result.pedidos,
       });
     }
 
@@ -96,60 +158,14 @@ async function handleTurn(state: StudioProjectState, action: TurnAction) {
       });
     }
 
-    // Modo Live com chaves reais.
-    // Provisório (Fase 4 troca pelos agentes de `ai_agents`): a chave ainda
-    // vem das variáveis de ambiente antigas, por provedor.
-    const mode = process.env.STUDIO_RUNTIME_MODE ?? 'demo';
-    if (mode === 'live') {
-      const agentMeta = state.agents.find((a) => a.id === chosen.id)!;
-      const providerKind =
-        agentMeta.provider === 'openai'
-          ? 'openai_compatible'
-          : (agentMeta.provider as 'anthropic' | 'google');
-      const apiKey =
-        providerKind === 'anthropic'
-          ? process.env.ANTHROPIC_API_KEY
-          : providerKind === 'google'
-            ? process.env.GOOGLE_GENERATIVE_AI_API_KEY
-            : process.env.OPENAI_API_KEY;
-      if (!apiKey) {
-        return NextResponse.json(
-          { error: `Falta a chave do provedor ${providerKind} no servidor.` },
-          { status: 503 }
-        );
-      }
-      const agentConfig: AgentConfig = {
-        id: agentMeta.id,
-        displayName: agentMeta.displayName,
-        providerKind,
-        baseUrl: providerKind === 'openai_compatible' ? 'https://api.openai.com/v1' : null,
-        modelName: agentMeta.modelName,
-        apiKey,
-      };
-      try {
-        const result = await invoke(agentConfig, {
-          system: `Você é um agente de desenvolvimento de jogos HTML5 em uma equipe multi-IA. Siga estritamente as invariantes: ${state.invariants.join('; ')}. Retorne JSON válido conforme AgentCheckpointV2.`,
-          messages: [
-            {
-              role: 'user',
-              content: `Tarefa: ${nextTask.title}
-Descrição: ${nextTask.description}
-Contrato: ${JSON.stringify(nextTask.interfaceContract)}
-Arquivos atuais: ${JSON.stringify(state.files.map((f) => ({ path: f.path, version: f.currentVersion, content: f.content })))}`,
-            },
-          ],
-        });
-
-        return NextResponse.json({
-          liveRawOutput: result,
-          message: `Resposta real recebida de ${agentMeta.displayName} (${result.usage.inputTokens + result.usage.outputTokens} tokens).`,
-        });
-      } catch (err) {
-        if (err instanceof RateLimitError) {
-          return NextResponse.json({ error: err.message }, { status: 429 });
-        }
-        throw err;
-      }
+    // Tarefas do planejador não existem no modo demo: só o Pong de exemplo
+    // tem passos determinísticos. O modo live já foi tratado acima.
+    if (nextTask.id !== 'task-2-paddles' && nextTask.id !== 'task-3-ball') {
+      return NextResponse.json({
+        state,
+        message:
+          'Esta tarefa foi criada pelo planejador e precisa do modo live. Ative STUDIO_RUNTIME_MODE=live na Vercel e publique de novo.',
+      });
     }
 
     // Execução determinística progressiva do Pong (Modo Demo / Local)
@@ -594,9 +610,67 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Ação inválida.' }, { status: 400 });
   }
 
+  const mode = process.env.STUDIO_RUNTIME_MODE ?? 'demo';
+  if (mode === 'live' && action !== 'run_next_turn') {
+    return NextResponse.json(
+      { error: 'A simulação só existe no modo demo. No modo live, os erros 429 acontecem de verdade.' },
+      { status: 400 }
+    );
+  }
+
   // Projeto salvo: o estado vem do banco, nunca do navegador.
   if (body.projectId) {
-    return runOnProject(body.projectId, (state) => handleTurn(state, action));
+    // Contexto live (agentes reais + uso de hoje) para o turno.
+    let live: LiveContext | null = null;
+    if (mode === 'live') {
+      const ctx = await getUserClient();
+      if (!ctx) return NextResponse.json({ error: 'Faça login para continuar.' }, { status: 401 });
+      try {
+        const [all, usedToday] = await Promise.all([
+          listAgents(ctx.supabase),
+          todayUsageByAgent(ctx.supabase, ctx.user.id),
+        ]);
+        live = { supabase: ctx.supabase, ownerId: ctx.user.id, agents: attachTodayUsage(all, usedToday) };
+      } catch (error) {
+        return NextResponse.json(
+          { error: error instanceof Error ? error.message : 'Erro ao listar agentes.' },
+          { status: 500 }
+        );
+      }
+    }
+    const res = await runOnProject(body.projectId, (state) => handleTurn(state, action, live));
+    if (!res.ok) return res;
+    // Mensagens da Equipe / Pedidos só depois do estado salvo.
+    try {
+      const data = (await res.clone().json()) as {
+        equipe?: EquipeOut[];
+        pedidos?: string | null;
+      };
+      if (data.equipe?.length || data.pedidos) {
+        const ctx = await getUserClient();
+        if (ctx) {
+          for (const m of data.equipe ?? []) {
+            await insertProjectMessage(ctx.supabase, ctx.user.id, body.projectId, 'equipe', {
+              authorType: m.agentId ? 'agent' : 'system',
+              agentId: m.agentId,
+              authorName: m.authorName,
+              content: m.content,
+              meta: { tag: m.tag as EquipeTag },
+            });
+          }
+          if (data.pedidos) {
+            await insertProjectMessage(ctx.supabase, ctx.user.id, body.projectId, 'pedidos', {
+              authorType: 'system',
+              authorName: 'Sistema',
+              content: data.pedidos,
+            });
+          }
+        }
+      }
+    } catch (error) {
+      console.error('[turn] falha ao gravar mensagens da equipe:', error instanceof Error ? error.message : error);
+    }
+    return res;
   }
 
   // Sem projeto salvo: só vale no demo aberto (sem login configurado).
@@ -606,5 +680,5 @@ export async function POST(req: NextRequest) {
   if (!body.state) {
     return NextResponse.json({ error: 'Estado do projeto ausente' }, { status: 400 });
   }
-  return handleTurn(body.state, action);
+  return handleTurn(body.state, action, null);
 }
