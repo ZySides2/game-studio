@@ -97,46 +97,48 @@ export function validatePlan(raw: unknown): { tasks: PlanTaskDraft[] } | { error
       return { error: `Há duas tarefas com o mesmo título (“${title}”).` };
     }
     titles.add(title.toLowerCase());
-    if (!isNonEmptyString(t.description, 600)) {
-      return { error: `A tarefa “${title}” está sem descrição válida.` };
-    }
-    if (!Array.isArray(t.depends_on)) {
-      return { error: `A tarefa “${title}” está sem depends_on (use [] quando não depender de nada).` };
-    }
-    for (const dep of t.depends_on as unknown[]) {
-      if (!Number.isInteger(dep) || (dep as number) < 0 || (dep as number) >= i) {
-        return {
-          error: `A tarefa “${title}” depende de uma tarefa inválida (depends_on só aceita tarefas anteriores da mesma lista).`,
-        };
-      }
-    }
-    if (!isRecord(t.interface_contract) || Object.keys(t.interface_contract).length === 0) {
-      return { error: `A tarefa “${title}” está sem interface_contract.` };
-    }
+    // Modelos menores (ex.: Groq 20b) às vezes devolvem campos frouxos —
+    // critério vazio, contrato ausente, depends_on inválido. Em vez de
+    // jogar o plano inteiro fora (e o pedido falhar), normaliza o que dá
+    // para salvar: só o título é inegociável.
+    const description = isNonEmptyString(t.description, 600)
+      ? (t.description as string).trim()
+      : title;
+    const rawDeps = Array.isArray(t.depends_on) ? (t.depends_on as unknown[]) : [];
+    const deps = rawDeps.filter(
+      (dep): dep is number => Number.isInteger(dep) && (dep as number) >= 0 && (dep as number) < i
+    );
     const contract: Record<string, string> = {};
-    for (const [k, v] of Object.entries(t.interface_contract)) {
-      if (!isNonEmptyString(v, 300)) {
-        return { error: `O contrato da tarefa “${title}” tem um valor inválido.` };
+    if (isRecord(t.interface_contract)) {
+      for (const [k, v] of Object.entries(t.interface_contract)) {
+        if (isNonEmptyString(v, 300)) contract[k] = (v as string).trim();
       }
-      contract[k] = (v as string).trim();
     }
-    if (
-      !Array.isArray(t.acceptance_criteria) ||
-      t.acceptance_criteria.length === 0 ||
-      t.acceptance_criteria.length > 5 ||
-      !(t.acceptance_criteria as unknown[]).every((c) => isNonEmptyString(c, 200))
-    ) {
-      return { error: `A tarefa “${title}” está sem critérios de aceitação válidos.` };
+    if (Object.keys(contract).length === 0) {
+      contract.objetivo = 'Concluir a tarefa mantendo o jogo funcionando.';
+    }
+    const rawCriteria =
+      typeof t.acceptance_criteria === 'string'
+        ? [t.acceptance_criteria]
+        : Array.isArray(t.acceptance_criteria)
+          ? (t.acceptance_criteria as unknown[])
+          : [];
+    const criteria = rawCriteria
+      .filter((c): c is string => isNonEmptyString(c, 200))
+      .map((c) => c.trim())
+      .slice(0, 5);
+    if (criteria.length === 0) {
+      criteria.push('A tarefa está concluída e o jogo continua funcionando.');
     }
     drafts.push({
       title,
-      description: (t.description as string).trim(),
+      description,
       dependsOn: [],
       interfaceContract: contract,
-      acceptanceCriteria: (t.acceptance_criteria as string[]).map((c) => c.trim()),
+      acceptanceCriteria: criteria,
     });
     // Guarda os índices para resolver depois de validar todas.
-    (drafts[i] as unknown as { _deps: number[] })._deps = t.depends_on as number[];
+    (drafts[i] as unknown as { _deps: number[] })._deps = deps;
   }
   return { tasks: drafts };
 }
@@ -192,7 +194,7 @@ function buildPlanPrompt(state: StudioProjectState, request: string): { system: 
     state.tasks
       .map((t) => `- ${t.title} [${t.status}]`)
       .join('\n') || '(nenhuma tarefa ainda)';
-  const system = `Você é o planejador de uma equipe multi-IA que constrói jogos HTML5. Quebre o pedido em fatias verticais jogáveis: cada tarefa entrega algo visível e testável no jogo. Regras: no máximo ${MAX_TASKS_PER_PLAN} tarefas; cada tarefa muda no máximo ~200 linhas; ES Modules desde a primeira (index.html + src/main.js como entrada, canvas #game 800x500, estado em window.__GAME_DEBUG__); depends_on usa índices 0-based dentro da lista, só para tarefas anteriores; interface_contract descreve os arquivos e o que cada um expõe; acceptance_criteria são verificáveis no navegador. Responda apenas com JSON válido no formato {"tasks":[{"title":"...","description":"...","depends_on":[0],"interface_contract":{"src/main.js":"..."},"acceptance_criteria":["..."]}]}}.`;
+  const system = `Você é o planejador de uma equipe multi-IA que constrói jogos HTML5. Quebre o pedido em fatias verticais jogáveis: cada tarefa entrega algo visível e testável no jogo. Regras: no máximo ${MAX_TASKS_PER_PLAN} tarefas; cada tarefa muda no máximo ~200 linhas; ES Modules desde a primeira (index.html + src/main.js como entrada, canvas #game 800x500, estado em window.__GAME_DEBUG__); depends_on usa índices 0-based dentro da lista, só para tarefas anteriores; interface_contract descreve os arquivos e o que cada um expõe; acceptance_criteria são verificáveis no navegador (1 a 5 por tarefa, nunca vazios); seja conciso — descrição e cada critério em 1 frase curta. Responda apenas com JSON válido no formato {"tasks":[{"title":"...","description":"...","depends_on":[0],"interface_contract":{"src/main.js":"..."},"acceptance_criteria":["..."]}]}}.`;
   const user = `Pedido: ${request}\n\nInvariantes do projeto (não quebrar): ${state.invariants.join('; ')}\n\nTarefas existentes:\n${existingTasks}\n\nArquivos atuais:\n${files || '(nenhum arquivo ainda)'}`;
   return { system, user };
 }
@@ -238,6 +240,13 @@ function rankPlannerCandidates(
   const withPlanning = eligible.filter((a) => a.capabilities.includes('planning'));
   const pool = withPlanning.length > 0 ? withPlanning : eligible;
   pool.sort((a, b) => {
+    // Quem já entregou hoje vai primeiro: falhas não somam tokens, então
+    // um agente que só falha ficaria em 0% para sempre e seria sempre o
+    // primeiro escolhido — queimando o orçamento de tempo do plano com
+    // tentativas que não funcionam. Dentro de cada grupo, menor % primeiro.
+    const pa = a.usedTodayTokens > 0 ? 0 : 1;
+    const pb = b.usedTodayTokens > 0 ? 0 : 1;
+    if (pa !== pb) return pa - pb;
     if (Math.abs(a.usedTodayPct - b.usedTodayPct) > 0.1) return a.usedTodayPct - b.usedTodayPct;
     const ta = lastDispatchedById.get(a.id);
     const tb = lastDispatchedById.get(b.id);
