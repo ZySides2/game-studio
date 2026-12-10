@@ -88,8 +88,11 @@ export const API_PRESETS: ApiPreset[] = [
     label: 'Mistral',
     providerKind: 'openai_compatible',
     baseUrl: 'https://api.mistral.ai/v1',
-    modelSuggestion: 'mistral-large-latest',
-    modelHint: 'Confira o nome atual em console.mistral.ai → Models.',
+    // Modelo base/padrão da Mistral (rápido, no plano grátis Experiment).
+    // O maior é mistral-large-latest (hoje Large 4); para código,
+    // codestral-latest. Verificado em 10/12/2026.
+    modelSuggestion: 'mistral-small-latest',
+    modelHint: 'Base: mistral-small-latest. Maior: mistral-large-latest. Código: codestral-latest.',
   },
   {
     key: 'xai',
