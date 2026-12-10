@@ -195,10 +195,19 @@ export async function POST(req: NextRequest) {
     const parsed = extractJson(result.text) as { verdict?: unknown; points?: unknown };
     if (parsed.verdict === 'aprovado' || parsed.verdict === 'ajustes') verdict = parsed.verdict;
     if (Array.isArray(parsed.points)) {
-      points = parsed.points.filter((p): p is string => typeof p === 'string').slice(0, 3);
+      points = parsed.points
+        .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+        .map((p) => p.trim())
+        .slice(0, 3);
     }
   } catch {
     points = [result.text.trim().slice(0, 400)];
+  }
+  // Uma revisão sem pontos úteis não é um "ajuste": vira aprovação, em vez
+  // de postar um marcador vazio na Equipe.
+  if (points.filter((p) => p.trim().length > 0).length === 0) {
+    verdict = 'aprovado';
+    points = [];
   }
 
   const content =

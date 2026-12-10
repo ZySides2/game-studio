@@ -144,15 +144,26 @@ export function validatePlan(raw: unknown): { tasks: PlanTaskDraft[] } | { error
 function toProjectTasks(drafts: PlanTaskDraft[], state: StudioProjectState): ProjectTask[] {
   const baseOrder =
     state.tasks.reduce((m, t) => Math.max(m, t.sequenceOrder), 0) + 1;
-  const ids = drafts.map(() => `task-${crypto.randomUUID().slice(0, 8)}`);
-  return drafts.map((d, i) => {
+  // Um pedido repetido não duplica as tarefas: ignora títulos que já
+  // existem no jogo (a usuária mandou o mesmo pedido duas vezes seguidas).
+  const existingTitles = new Set(
+    state.tasks.map((t) => t.title.trim().toLowerCase())
+  );
+  const kept = drafts
+    .map((d, i) => ({ d, i }))
+    .filter(({ d }) => !existingTitles.has(d.title.trim().toLowerCase()));
+  const keptIndices = new Set(kept.map((k) => k.i));
+  const ids = new Map(kept.map((k) => [k.i, `task-${crypto.randomUUID().slice(0, 8)}`]));
+  return kept.map(({ d, i }, j) => {
     const deps = (d as unknown as { _deps?: number[] })._deps ?? [];
     return {
-      id: ids[i],
-      sequenceOrder: baseOrder + i,
+      id: ids.get(i)!,
+      sequenceOrder: baseOrder + j,
       title: d.title,
       description: d.description,
-      dependsOn: deps.map((idx) => ids[idx]),
+      dependsOn: deps
+        .filter((idx) => keptIndices.has(idx))
+        .map((idx) => ids.get(idx)!),
       requiredCapabilities: ['code'],
       interfaceContract: d.interfaceContract,
       acceptanceCriteria: d.acceptanceCriteria,
@@ -388,6 +399,18 @@ export async function runPlannerFlow(
             /* a pausa é um detalhe; o failover continua */
           }
         }
+        // Timeout: o provedor estava lento. Cooldown curto (5 min) para o
+        // próximo pedido não tentar ele primeiro de novo (falhas não somam
+        // tokens, então ele ficaria em 0% para sempre).
+        if (code === 'timeout') {
+          try {
+            await updateAgent(supabase, row.id, {
+              cooldownUntil: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+            });
+          } catch {
+            /* o failover continua mesmo sem o cooldown */
+          }
+        }
         // O teto de tempo da próxima tentativa é decidido no topo do loop.
         continue;
       }
@@ -422,11 +445,25 @@ export async function runPlannerFlow(
         failures.push({ name: row.displayName, message: `Plano inválido: ${validated.error}` });
         continue;
       }
-      const tasks = toProjectTasks(validated.tasks, state);
+      // Auto-limpeza: se o jogo já tem tarefas com o mesmo título (plano
+      // duplicado de um pedido repetido), mantém só a primeira de cada —
+      // o epoch #3 ficou com as 8 tarefas duplicadas assim.
+      const seenTitles = new Set<string>();
+      const dedupedTasks = state.tasks.filter((t) => {
+        const key = t.title.trim().toLowerCase();
+        if (seenTitles.has(key)) return false;
+        seenTitles.add(key);
+        return true;
+      });
+      const cleanState = { ...state, tasks: dedupedTasks };
+      const tasks = toProjectTasks(validated.tasks, cleanState);
       const skippedNote = pausedNotes.length > 0 ? ` ${pausedNotes.join(' ')}` : '';
-      const summary = `Vou fazer isso em ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'}: ${tasks
-        .map((t, i) => `${i + 1}. ${t.title}`)
-        .join('; ')}. Começando pela primeira.${skippedNote}`;
+      const summary =
+        tasks.length === 0
+          ? `Essas tarefas já existem no jogo — nada de novo para planejar.${skippedNote}`
+          : `Vou fazer isso em ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'}: ${tasks
+              .map((t, i) => `${i + 1}. ${t.title}`)
+              .join('; ')}. Começando pela primeira.${skippedNote}`;
       const now = new Date().toISOString();
       const newEvent = {
         id: `evt-${crypto.randomUUID()}`,
@@ -435,11 +472,14 @@ export async function runPlannerFlow(
         actorType: 'agent' as const,
         layer: 'raw' as const,
         eventType: 'plan_created',
-        summary: `${row.displayName} planejou ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'} a partir do pedido.`,
+        summary:
+          tasks.length === 0
+            ? `${row.displayName} revisou o pedido — as tarefas já existiam.`
+            : `${row.displayName} planejou ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'} a partir do pedido.`,
         createdAt: now,
       };
       return NextResponse.json({
-        state: { ...state, tasks: [...state.tasks, ...tasks], events: [newEvent, ...state.events] },
+        state: { ...state, tasks: [...dedupedTasks, ...tasks], events: [newEvent, ...state.events] },
         tasks,
         summary,
         agentName: row.displayName,

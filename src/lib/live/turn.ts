@@ -196,7 +196,7 @@ function buildTurnPrompt(
       return `--- ${f.path} (versão atual ${f.currentVersion}) ---\n${content}`;
     })
     .join('\n\n');
-  const system = `Você é um agente de desenvolvimento de jogos HTML5 em uma equipe multi-IA. Escreva código real e jogável, sem placeholders. Regras duras: responda APENAS com JSON válido no formato {"checkpoint": {...}, "files": [{"path": "...", "action": "create|update|delete", "content": "..."}]}; os arquivos vão INTEIROS (nunca diff por linha); no máximo ~200 linhas alteradas no total; ES Modules nativos, sem bundler; index.html com canvas #game 800x500 e <script type="module" src="./src/main.js">; exponha o estado em window.__GAME_DEBUG__; zero erros de runtime. O checkpoint segue o schema v2: operation_id, task_id, agent_id e lease_epoch DEVEM ser exatamente os informados abaixo; modified_files precisa de from_version igual à versão atual do arquivo (0 para criar) e to_version = from_version + 1; instructions_for_successor com no mínimo 15 caracteres, concreta (módulo, função, contrato).`;
+  const system = `Você é um agente de desenvolvimento de jogos HTML5 em uma equipe multi-IA. Escreva código real e jogável, sem placeholders. Regras duras: responda APENAS com JSON válido no formato {"checkpoint": {...}, "files": [{"path": "...", "action": "create|update|delete", "content": "..."}]}; os arquivos vão INTEIROS (nunca diff por linha); no máximo ~200 linhas alteradas no total; ES Modules nativos, sem bundler; index.html com canvas #game 800x500 e <script type="module" src="./src/main.js">; exponha o estado em window.__GAME_DEBUG__; zero erros de runtime. O checkpoint segue o schema v2: operation_id, task_id, agent_id e lease_epoch DEVEM ser exatamente os informados abaixo; status DEVE ser um destes — in_progress, ready_for_validation, handoff_limit, handoff_429, completed, failed — use ready_for_validation quando a tarefa estiver pronta para testar; modified_files precisa de from_version igual à versão atual do arquivo (0 para criar) e to_version = from_version + 1; instructions_for_successor com no mínimo 15 caracteres, concreta (módulo, função, contrato).`;
   const user = [
     `operation_id: ${opId}`,
     `task_id: ${task.id}`,
@@ -218,6 +218,34 @@ function buildTurnPrompt(
   return { system, user };
 }
 
+const CHECKPOINT_STATUSES = [
+  'in_progress',
+  'ready_for_validation',
+  'handoff_limit',
+  'handoff_429',
+  'completed',
+  'failed',
+];
+/**
+ * O prompt e o schema dizem os valores válidos, mas modelos abertos
+ * (ex.: Groq gpt-oss) às vezes respondem com sinônimos ("done", "ready").
+ * Rejeitar por isso desperdiça um turno inteiro — e 3 respostas inválidas
+ * travam a tarefa. Normaliza antes de validar.
+ */
+const STATUS_ALIASES: Record<string, string> = {
+  done: 'completed',
+  complete: 'completed',
+  success: 'completed',
+  finished: 'completed',
+  ready: 'ready_for_validation',
+  'ready for validation': 'ready_for_validation',
+  'in progress': 'in_progress',
+  'in-progress': 'in_progress',
+  error: 'failed',
+  fail: 'failed',
+  handoff: 'handoff_limit',
+};
+
 const TURN_JSON_SCHEMA = {
   type: 'object',
   properties: {
@@ -228,7 +256,7 @@ const TURN_JSON_SCHEMA = {
         task_id: { type: 'string' },
         agent_id: { type: 'string' },
         lease_epoch: { type: 'integer' },
-        status: { type: 'string' },
+        status: { type: 'string', enum: CHECKPOINT_STATUSES },
         approach_strategy: { type: 'string' },
         completed: { type: 'array', items: { type: 'string' } },
         remaining: { type: 'array', items: { type: 'string' } },
@@ -288,14 +316,6 @@ interface ValidatedCheckpoint {
   files: { path: string; action: 'create' | 'update' | 'delete'; content: string }[];
 }
 
-const CHECKPOINT_STATUSES = [
-  'in_progress',
-  'ready_for_validation',
-  'handoff_limit',
-  'handoff_429',
-  'completed',
-  'failed',
-];
 const FAILURE_SOURCES = ['none', 'game_runtime', 'game_assertion', 'harness_error'] as const;
 
 function validateCheckpoint(
@@ -315,8 +335,10 @@ function validateCheckpoint(
   if (cp.task_id !== task.id) return fail('task_id não confere com a tarefa do turno.');
   if (cp.agent_id !== agentId) return fail('agent_id não confere com o agente do turno.');
   if (cp.lease_epoch !== nextEpoch) return fail('lease_epoch não confere com o turno.');
-  if (typeof cp.status !== 'string' || !CHECKPOINT_STATUSES.includes(cp.status)) {
-    return fail('status do checkpoint inválido.');
+  const rawStatus = typeof cp.status === 'string' ? cp.status.trim().toLowerCase() : '';
+  const normalizedStatus = STATUS_ALIASES[rawStatus] ?? rawStatus;
+  if (!CHECKPOINT_STATUSES.includes(normalizedStatus)) {
+    return fail(`status do checkpoint inválido (“${typeof cp.status === 'string' ? cp.status : 'ausente'}” — use ready_for_validation).`);
   }
   if (!isNonEmptyString(cp.approach_strategy, 1000)) {
     return fail('approach_strategy inválida (muito curta ou ausente).');
@@ -605,6 +627,19 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
       const until = new Date(Date.now() + seconds * 1000).toISOString();
       cooldownById.set(row.id, until);
       await updateAgent(supabase, row.id, { cooldownUntil: until });
+    }
+    // Timeout: o provedor estava lento. Um cooldown curto (5 min) evita
+    // que ele seja o primeiro escolhido em todo turno — falhas não somam
+    // tokens, então ele ficaria em 0% para sempre e travaria cada turno
+    // por 8s antes do bastão passar para quem funciona.
+    if (code === 'timeout') {
+      const until = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      cooldownById.set(row.id, until);
+      try {
+        await updateAgent(supabase, row.id, { cooldownUntil: until });
+      } catch {
+        /* o bastão continua mesmo sem o cooldown */
+      }
     }
     // Erro persistente (sem créditos, chave inválida, modelo inexistente):
     // não se resolve sozinho e, com 0% do orçamento usado, o agente seria o
