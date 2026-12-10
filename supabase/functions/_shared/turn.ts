@@ -208,7 +208,8 @@ O checkpoint segue o schema v2 e TODOS os campos abaixo são obrigatórios — n
 - current_state: objeto {"is_runnable": true, "exposed_debug_globals": ["window.__GAME_DEBUG__"], "active_contracts": {...}}.
 - test_result: objeto com o resultado do seu teste; pode ser {} se você ainda não testou (o teste real roda no navegador depois).
 - risks: array com no máximo 3 strings (pode ser []).
-- instructions_for_successor: no mínimo 15 caracteres, concreta (módulo, função, contrato). Exemplo: "Se o loop travar, revise o requestAnimationFrame em src/main.js mantendo o canvas #game 800x500."`;
+- instructions_for_successor: no mínimo 15 caracteres, concreta (módulo, função, contrato). Exemplo: "Se o loop travar, revise o requestAnimationFrame em src/main.js mantendo o canvas #game 800x500."
+- Sem mudança: se os arquivos atuais já cumprem todos os critérios da tarefa e não há nada para mudar, devolva files: [] e diga em completed que nada precisou mudar — o teste do navegador vai confirmar. Nunca devolva arquivos com content vazio fingindo mudança.`;
   const user = [
     `operation_id: ${opId}`,
     `task_id: ${task.id}`,
@@ -313,6 +314,8 @@ const TURN_JSON_SCHEMA = {
 interface ValidatedCheckpoint {
   payload: CheckpointRecord['payload'];
   files: { path: string; action: 'create' | 'update' | 'delete'; content: string }[];
+  /** Turno sem alteração: o modelo confirmou que os arquivos atuais já cumprem a tarefa. */
+  noChange?: boolean;
 }
 
 const FAILURE_SOURCES = ['none', 'game_runtime', 'game_assertion', 'harness_error'] as const;
@@ -489,7 +492,14 @@ function validateCheckpoint(
   const finalMods = [...canonical.values()]
     .filter((m) => m.action === 'delete' || contentsByPath.has(m.path))
     .slice(0, MAX_MODIFIED_FILES);
-  if (finalMods.length === 0) {
+  // Sem mudança (2026-12-10): o modelo pode devolver zero arquivos quando
+  // os atuais já cumprem a tarefa (ex.: esqueleto já pronto) — antes, isso
+  // rejeitava o turno e queimava tentativa e cota. Se já existe ao menos
+  // um arquivo, o turno vira "sem alteração" e o harness decide sobre os
+  // arquivos atuais (ele continua sendo o árbitro). Sem nenhum arquivo,
+  // não há o que testar: rejeita como antes.
+  const noChange = finalMods.length === 0;
+  if (noChange && state.files.every((f) => f.isDeleted)) {
     return fail('Nenhum arquivo válido na resposta — todo arquivo precisa de path e content (o conteúdo completo).');
   }
   const validatedFiles: ValidatedCheckpoint['files'] = finalMods.map((m) => ({
@@ -534,17 +544,21 @@ function validateCheckpoint(
       harness_run_id: null,
       nonce: null,
       project_snapshot_hash: null,
-      tested_files: validatedFiles.map((f) => {
-        const entry = finalMods.find((m) => m.path === f.path);
-        return { path: f.path, version: entry?.to_version ?? 1 };
-      }),
+      tested_files: noChange
+        ? state.files
+            .filter((f) => !f.isDeleted)
+            .map((f) => ({ path: f.path, version: f.currentVersion }))
+        : validatedFiles.map((f) => {
+            const entry = finalMods.find((m) => m.path === f.path);
+            return { path: f.path, version: entry?.to_version ?? 1 };
+          }),
       fps_measured: null,
       logs: ['[HARNESS] Aguardando execução no navegador (aba Preview).'],
     },
     risks,
     instructions_for_successor: instructionsForSuccessor,
   };
-  return { ok: true, value: { payload, files: validatedFiles } };
+  return { ok: true, value: { payload, files: validatedFiles, noChange } };
 }
 
 export interface RunLiveTurnInput {
@@ -860,7 +874,7 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
           actorType: 'system' as const,
           layer: 'raw' as const,
           eventType: 'invalid_checkpoint',
-          summary: `${row.displayName} devolveu uma resposta inválida (${validated.error}). Tentativa ${attemptCount}/${nextTask.maxAttempts}.`,
+          summary: `${row.displayName} devolveu uma resposta inválida (${validated.error}). Tentativa ${attemptCount}/${nextTask.maxAttempts}. Resposta bruta (primeiros 2000 caracteres): ${result.text.slice(0, 2000)}`,
           createdAt: nowIso,
         },
         ...state.events,
@@ -1028,12 +1042,14 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
   };
   return {
     state: nextState,
-    message: `${row.displayName} enviou o código da tarefa “${nextTask.title}”. Abra a aba Preview para o teste rodar e aprovar o turno.`,
+    message: validated.value.noChange
+      ? `${row.displayName} confirmou que os arquivos da tarefa “${nextTask.title}” já estão completos (sem alterações). Abra a aba Preview para o teste confirmar e aprovar o turno.`
+      : `${row.displayName} enviou o código da tarefa “${nextTask.title}”. Abra a aba Preview para o teste rodar e aprovar o turno.`,
     equipe: [
       {
         agentId: row.id,
         authorName: row.displayName,
-        content: `${row.displayName} assumiu a tarefa ${taskNumber} “${nextTask.title}” (menor uso do dia: ${chosen.usedTodayPct}%)${auto ? ' — continuação automática' : ''} e enviou o código — aguardando o teste do navegador.`,
+        content: `${row.displayName} assumiu a tarefa ${taskNumber} “${nextTask.title}” (menor uso do dia: ${chosen.usedTodayPct}%)${auto ? ' — continuação automática' : ''}${validated.value.noChange ? ' sem alterações (os arquivos já estavam completos)' : ' e enviou o código'} — aguardando o teste do navegador.`,
         tag: 'assumiu',
       },
     ],
