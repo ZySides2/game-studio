@@ -72,6 +72,16 @@ export function ProjectsHome({
         setBusy(false);
         return;
       }
+      // O pedido digitado na criação antes só virava a descrição do jogo e
+      // nada acontecia: o planejador só rodava na aba Pedidos. Agora o pedido
+      // inicial já dispara o planejador sozinho (sem travar a navegação).
+      if (data.id && prompt.trim()) {
+        fetch('/api/pedidos', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ projectId: data.id, content: prompt.trim() }),
+        }).catch(() => {});
+      }
       router.push(`/p/${data.id}`);
     } catch {
       setError('Falha de conexão ao criar o jogo.');
