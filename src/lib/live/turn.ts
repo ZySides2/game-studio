@@ -606,6 +606,19 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
       cooldownById.set(row.id, until);
       await updateAgent(supabase, row.id, { cooldownUntil: until });
     }
+    // Erro persistente (sem créditos, chave inválida, modelo inexistente):
+    // não se resolve sozinho e, com 0% do orçamento usado, o agente seria o
+    // primeiro escolhido em todo turno. Pausa para o próximo turno já cair
+    // num agente que funciona. Reative na aba APIs depois de resolver.
+    const persistent =
+      code === 'no_credits' || code === 'auth' || code === 'model_not_found';
+    if (persistent) {
+      try {
+        await updateAgent(supabase, row.id, { isEnabled: false });
+      } catch {
+        /* a pausa é um detalhe; o bastão continua */
+      }
+    }
     const successorCtx = selectNextAvailableAgent(
       contexts,
       nextTask.requiredCapabilities,
@@ -637,7 +650,7 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
           eventType: is429 ? 'agent_429_handoff' : 'agent_failed_handoff',
           summary: is429
             ? `${row.displayName} caiu por limite (429). Bastão transferido para ${successor?.displayName ?? 'fila de espera'} (epoch ${nextEpoch}).`
-            : `${row.displayName} falhou (${translateErrorCode(code)}). Bastão transferido para ${successor?.displayName ?? 'fila de espera'}.`,
+            : `${row.displayName} falhou (${translateErrorCode(code)}). Bastão transferido para ${successor?.displayName ?? 'fila de espera'}.${persistent ? ` ${row.displayName} foi pausado automaticamente.` : ''}`,
           createdAt: nowIso,
         },
         ...state.events,
@@ -647,14 +660,14 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
       state: nextState,
       message: is429
         ? `${row.displayName} bateu no limite (429) e passou o bastão para ${successor?.displayName ?? 'a fila'}. Toque em Executar para continuar.`
-        : `${row.displayName} falhou: ${translateErrorCode(code)} ${successor ? `${successor.displayName} assumiu — toque em Executar para continuar.` : 'Nenhum outro agente disponível.'}`,
+        : `${row.displayName} falhou: ${translateErrorCode(code)}${persistent ? ' Ele foi pausado automaticamente — reative na aba APIs depois de resolver.' : ''} ${successor ? `${successor.displayName} assumiu — toque em Executar para continuar.` : 'Nenhum outro agente disponível.'}`,
       equipe: [
         {
           agentId: row.id,
           authorName: row.displayName,
           content: is429
             ? `${row.displayName} caiu por limite (429) na tarefa “${nextTask.title}” e passou o bastão para ${successor?.displayName ?? 'a fila de espera'}. Nada foi perdido.`
-            : `${row.displayName} falhou na tarefa “${nextTask.title}”: ${translateErrorCode(code)} ${successor ? `${successor.displayName} assume no próximo turno.` : 'Sem sucessor disponível.'}`,
+            : `${row.displayName} falhou na tarefa “${nextTask.title}”: ${translateErrorCode(code)}${persistent ? ' Ele foi pausado automaticamente.' : ''} ${successor ? `${successor.displayName} assume no próximo turno.` : 'Sem sucessor disponível.'}`,
           tag: 'bastao',
         },
       ],

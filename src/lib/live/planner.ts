@@ -207,18 +207,23 @@ const PLAN_JSON_SCHEMA = {
   required: ['tasks'],
 };
 
-function pickPlannerAgent(
+/**
+ * Candidatos ao planejamento, ordenados: menor % do orçamento do dia
+ * primeiro, preferência por quem tem a capacidade `planning`, desempate por
+ * quem está há mais tempo sem ser despachado. O planejador tenta em ordem
+ * (failover): se um cai por erro do provedor, o próximo assume.
+ */
+function rankPlannerCandidates(
   agents: AgentWithUsage[],
   lastDispatchedById: Map<string, string | null>
-): AgentWithUsage | null {
-  const now = Date.now();
+): AgentWithUsage[] {
   const eligible = agents.filter((a) => {
     if (!a.isEnabled) return false;
     if (a.status === 'paused' || a.status === 'exhausted' || a.status === 'warning') return false;
     if (a.status === 'cooldown') return false;
     return true;
   });
-  if (eligible.length === 0) return null;
+  if (eligible.length === 0) return [];
   const withPlanning = eligible.filter((a) => a.capabilities.includes('planning'));
   const pool = withPlanning.length > 0 ? withPlanning : eligible;
   pool.sort((a, b) => {
@@ -227,8 +232,14 @@ function pickPlannerAgent(
     const tb = lastDispatchedById.get(b.id);
     return (ta ? new Date(ta).getTime() : 0) - (tb ? new Date(tb).getTime() : 0);
   });
-  return pool[0] ?? null;
+  return pool;
 }
+
+const PERSISTENT_PLANNER_REASON: Record<string, string> = {
+  no_credits: 'sem créditos no provedor',
+  auth: 'chave inválida ou sem permissão',
+  model_not_found: 'modelo não encontrado',
+};
 
 export interface PlannerFlowResult {
   ok: boolean;
@@ -274,54 +285,100 @@ export async function runPlannerFlow(
     const lastDispatchedById = new Map(
       state.agents.map((a) => [a.id, a.lastDispatchedAt] as [string, string | null])
     );
-    const chosen = pickPlannerAgent(agents, lastDispatchedById);
-    if (!chosen) {
+    // Failover: tenta os agentes em ordem. Se um cai por erro do provedor,
+    // o próximo assume — é a promessa do estúdio: um bate no limite, outro
+    // continua. Sem isso, um agente sem créditos (sempre com 0% do dia
+    // usado, sempre o primeiro da fila) travava todo pedido.
+    const candidates = rankPlannerCandidates(agents, lastDispatchedById);
+    if (candidates.length === 0) {
       return NextResponse.json(
         { error: 'Nenhum agente disponível para planejar agora. Cadastre uma API na aba APIs ou aguarde o cooldown.' },
         { status: 400 }
       );
     }
-    let row: AgentRow | null;
-    try {
-      row = await getAgentWithKey(supabase, chosen.id);
-    } catch {
-      row = null;
-    }
-    if (!row) {
-      return NextResponse.json({ error: 'Agente não encontrado.' }, { status: 404 });
-    }
-    let apiKey: string;
-    try {
-      apiKey = decryptApiKey(row.apiKeyEnc);
-    } catch (error) {
-      if (error instanceof KeysSecretMissingError) {
-        return NextResponse.json({ ok: false, error: error.message }, { status: 503 });
+    const startedAt = Date.now();
+    const failures: { name: string; message: string }[] = [];
+    const pausedNotes: string[] = [];
+    for (const chosen of candidates.slice(0, 3)) {
+      let row: AgentRow | null;
+      try {
+        row = await getAgentWithKey(supabase, chosen.id);
+      } catch {
+        row = null;
       }
-      return NextResponse.json(
-        { error: 'Não consegui ler a chave salva deste agente. Cadastre a chave de novo.' },
-        { status: 500 }
-      );
-    }
-    const config: AgentConfig = {
-      id: row.id,
-      displayName: row.displayName,
-      providerKind: row.providerKind,
-      baseUrl: row.baseUrl,
-      modelName: row.modelName,
-      apiKey,
-    };
-    const { system, user: userPrompt } = buildPlanPrompt(state, trimmed);
-    let result;
-    try {
-      result = await invoke(config, {
-        system,
-        messages: [{ role: 'user', content: userPrompt }],
-        maxOutputTokens: 4096,
-        lowThinking: true,
-        jsonSchema: PLAN_JSON_SCHEMA,
-      });
-    } catch (error) {
-      const code = errorCodeOf(error);
+      if (!row) {
+        failures.push({ name: chosen.displayName, message: 'Agente não encontrado.' });
+        continue;
+      }
+      let apiKey: string;
+      try {
+        apiKey = decryptApiKey(row.apiKeyEnc);
+      } catch (error) {
+        if (error instanceof KeysSecretMissingError) {
+          return NextResponse.json({ ok: false, error: error.message }, { status: 503 });
+        }
+        failures.push({ name: row.displayName, message: 'Não consegui ler a chave salva deste agente.' });
+        continue;
+      }
+      const config: AgentConfig = {
+        id: row.id,
+        displayName: row.displayName,
+        providerKind: row.providerKind,
+        baseUrl: row.baseUrl,
+        modelName: row.modelName,
+        apiKey,
+      };
+      const { system, user: userPrompt } = buildPlanPrompt(state, trimmed);
+      let result;
+      try {
+        result = await invoke(config, {
+          system,
+          messages: [{ role: 'user', content: userPrompt }],
+          maxOutputTokens: 4096,
+          lowThinking: true,
+          jsonSchema: PLAN_JSON_SCHEMA,
+        });
+      } catch (error) {
+        const code = errorCodeOf(error);
+        await recordUsageEvent(supabase, {
+          ownerId: user.id,
+          agentId: row.id,
+          agentName: row.displayName,
+          providerKind: row.providerKind,
+          modelName: row.modelName,
+          projectId,
+          kind: 'planejador',
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: null,
+          ok: false,
+          errorCode: code,
+        });
+        if (error && typeof error === 'object' && 'retryAfterSeconds' in error) {
+          const seconds = (error as { retryAfterSeconds: number }).retryAfterSeconds ?? 60;
+          await updateAgent(supabase, row.id, {
+            cooldownUntil: new Date(Date.now() + seconds * 1000).toISOString(),
+          });
+        }
+        const reason = translateErrorCode(code);
+        failures.push({ name: row.displayName, message: reason });
+        // Erro persistente (sem créditos, chave inválida, modelo inexistente)
+        // não se resolve sozinho: pausa o agente para ele não ser o primeiro
+        // escolhido em todo plano e falhar sempre. Reative na aba APIs depois
+        // de resolver (ex.: recarregar créditos).
+        const persistentReason = PERSISTENT_PLANNER_REASON[code];
+        if (persistentReason) {
+          try {
+            await updateAgent(supabase, row.id, { isEnabled: false });
+            pausedNotes.push(`${row.displayName} foi pausado automaticamente (${persistentReason}).`);
+          } catch {
+            /* a pausa é um detalhe; o failover continua */
+          }
+        }
+        // O limite da função é 10s: só tenta o próximo se ainda há folga.
+        if (Date.now() - startedAt > 5000) break;
+        continue;
+      }
       await recordUsageEvent(supabase, {
         ownerId: user.id,
         agentId: row.id,
@@ -330,78 +387,62 @@ export async function runPlannerFlow(
         modelName: row.modelName,
         projectId,
         kind: 'planejador',
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: null,
-        ok: false,
-        errorCode: code,
+        inputTokens: result.usage.inputTokens,
+        outputTokens: result.usage.outputTokens,
+        costUsd: computeCostUsd(
+          result.usage.inputTokens,
+          result.usage.outputTokens,
+          row.priceInPer1m,
+          row.priceOutPer1m
+        ),
+        ok: true,
       });
-      if (error && typeof error === 'object' && 'retryAfterSeconds' in error) {
-        const seconds = (error as { retryAfterSeconds: number }).retryAfterSeconds ?? 60;
-        await updateAgent(supabase, row.id, {
-          cooldownUntil: new Date(Date.now() + seconds * 1000).toISOString(),
-        });
-      }
-      return NextResponse.json(
-        { error: translateErrorCode(code), errorDetail: error instanceof Error ? error.message : '' },
-        { status: 502 }
-      );
-    }
-    await recordUsageEvent(supabase, {
-      ownerId: user.id,
-      agentId: row.id,
-      agentName: row.displayName,
-      providerKind: row.providerKind,
-      modelName: row.modelName,
-      projectId,
-      kind: 'planejador',
-      inputTokens: result.usage.inputTokens,
-      outputTokens: result.usage.outputTokens,
-      costUsd: computeCostUsd(
-        result.usage.inputTokens,
-        result.usage.outputTokens,
-        row.priceInPer1m,
-        row.priceOutPer1m
-      ),
-      ok: true,
-    });
 
-    let parsed: unknown;
-    try {
-      parsed = extractJson(result.text);
-    } catch {
-      return NextResponse.json(
-        { error: 'O planejador não respondeu em JSON válido. Tente o pedido de novo.' },
-        { status: 502 }
-      );
+      let parsed: unknown;
+      try {
+        parsed = extractJson(result.text);
+      } catch {
+        failures.push({ name: row.displayName, message: 'O planejador não respondeu em JSON válido.' });
+        if (Date.now() - startedAt > 5000) break;
+        continue;
+      }
+      const validated = validatePlan(parsed);
+      if ('error' in validated) {
+        failures.push({ name: row.displayName, message: `Plano inválido: ${validated.error}` });
+        if (Date.now() - startedAt > 5000) break;
+        continue;
+      }
+      const tasks = toProjectTasks(validated.tasks, state);
+      const skippedNote = pausedNotes.length > 0 ? ` ${pausedNotes.join(' ')}` : '';
+      const summary = `Vou fazer isso em ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'}: ${tasks
+        .map((t, i) => `${i + 1}. ${t.title}`)
+        .join('; ')}. Começando pela primeira.${skippedNote}`;
+      const now = new Date().toISOString();
+      const newEvent = {
+        id: `evt-${crypto.randomUUID()}`,
+        taskId: tasks[0]?.id ?? null,
+        agentId: row.id,
+        actorType: 'agent' as const,
+        layer: 'raw' as const,
+        eventType: 'plan_created',
+        summary: `${row.displayName} planejou ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'} a partir do pedido.`,
+        createdAt: now,
+      };
+      return NextResponse.json({
+        state: { ...state, tasks: [...state.tasks, ...tasks], events: [newEvent, ...state.events] },
+        tasks,
+        summary,
+        agentName: row.displayName,
+        agentId: row.id,
+        message: summary,
+        skippedNote: skippedNote.trim(),
+      });
     }
-    const validated = validatePlan(parsed);
-    if ('error' in validated) {
-      return NextResponse.json({ error: `Plano inválido: ${validated.error}` }, { status: 502 });
-    }
-    const tasks = toProjectTasks(validated.tasks, state);
-    const summary = `Vou fazer isso em ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'}: ${tasks
-      .map((t, i) => `${i + 1}. ${t.title}`)
-      .join('; ')}. Começando pela primeira.`;
-    const now = new Date().toISOString();
-    const newEvent = {
-      id: `evt-${crypto.randomUUID()}`,
-      taskId: tasks[0]?.id ?? null,
-      agentId: row.id,
-      actorType: 'agent' as const,
-      layer: 'raw' as const,
-      eventType: 'plan_created',
-      summary: `${row.displayName} planejou ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'} a partir do pedido.`,
-      createdAt: now,
-    };
-    return NextResponse.json({
-      state: { ...state, tasks: [...state.tasks, ...tasks], events: [newEvent, ...state.events] },
-      tasks,
-      summary,
-      agentName: row.displayName,
-      agentId: row.id,
-      message: summary,
-    });
+    const detail = failures.map((f) => `${f.name}: ${f.message}`).join(' · ');
+    return NextResponse.json(
+      { error: `Nenhum agente conseguiu planejar: ${detail}` },
+      { status: 502 }
+    );
   });
 
   if (!res.ok) {
@@ -415,7 +456,7 @@ export async function runPlannerFlow(
     return { ok: false, error, status: res.status };
   }
 
-  let data: { tasks?: ProjectTask[]; summary?: string; agentName?: string; agentId?: string };
+  let data: { tasks?: ProjectTask[]; summary?: string; agentName?: string; agentId?: string; skippedNote?: string };
   try {
     data = (await res.clone().json()) as typeof data;
   } catch {
@@ -425,6 +466,7 @@ export async function runPlannerFlow(
   const summary = data.summary ?? '';
   const agentName = data.agentName ?? 'Planejador';
   const agentId = data.agentId ?? null;
+  const skippedNote = data.skippedNote ? ` ${data.skippedNote}` : '';
   try {
     await insertProjectMessage(supabase, user.id, projectId, 'pedidos', {
       authorType: 'agent',
@@ -436,7 +478,7 @@ export async function runPlannerFlow(
       authorType: 'agent',
       agentId,
       authorName: agentName,
-      content: `${agentName} planejou ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'}: ${tasks.map((t) => t.title).join(' · ')}`,
+      content: `${agentName} planejou ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'}: ${tasks.map((t) => t.title).join(' · ')}${skippedNote}`,
       meta: { tag: 'planejamento' },
     });
   } catch (error) {
