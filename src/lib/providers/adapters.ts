@@ -1,176 +1,380 @@
 /**
- * Adaptadores unificados para os provedores de IA (Anthropic, OpenAI, Google).
- * Todas as chamadas ocorrem exclusivamente no servidor, com reserva prévia de orçamento
- * e normalização de tokens/custo para o usage_ledger.
+ * Adaptadores dos provedores de IA (Anthropic, Google Gemini, OpenAI-compatível).
+ *
+ * Todas as chamadas ocorrem exclusivamente no servidor. Cada chamada usa a
+ * chave do agente cadastrado (nunca chaves fixas em variáveis de ambiente
+ * para os agentes novos). Nomes de modelo e preços NÃO são hardcodados aqui:
+ * o modelo vem do cadastro do agente e o preço, quando informado pelo
+ * usuário, fica na linha do agente no banco.
+ *
+ * Uso:
+ *   const out = await invoke(agent, {
+ *     system: '...',
+ *     messages: [{ role: 'user', content: '...' }],
+ *     maxOutputTokens: 1024,
+ *   });
+ *   // out = { text, usage: { inputTokens, outputTokens } }
  */
 
-export interface ProviderTurnInput {
-  agentId: string;
-  provider: string;
+export type ProviderKind = 'anthropic' | 'google' | 'openai_compatible';
+
+export interface AgentConfig {
+  id: string;
+  displayName: string;
+  providerKind: ProviderKind;
+  baseUrl?: string | null;
   modelName: string;
-  systemPrompt: string;
-  userPrompt: string;
+  apiKey: string;
+}
+
+export interface ChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface InvokeInput {
+  system?: string;
+  messages: ChatMessage[];
   maxOutputTokens?: number;
+  /** Quando presente, o provedor é instruído a responder só com JSON. */
+  jsonSchema?: unknown;
 }
 
-export interface ProviderTurnOutput {
-  rawText: string;
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens: number;
-  costUsd: number;
-  providerCallId: string;
+export interface InvokeResult {
+  text: string;
+  usage: { inputTokens: number; outputTokens: number };
+  raw?: unknown;
 }
 
-const PRICING_PER_1M: Record<string, { input: number; output: number }> = {
-  'claude-sonnet-4': { input: 3.0, output: 15.0 },
-  'gpt-4.1': { input: 2.0, output: 8.0 },
-  'gemini-2.5-pro': { input: 1.25, output: 10.0 },
-};
-
-export function estimateCostUsd(modelName: string, inputTokens: number, outputTokens: number): number {
-  const rate = PRICING_PER_1M[modelName] ?? { input: 2.0, output: 8.0 };
-  const cost = (inputTokens / 1_000_000) * rate.input + (outputTokens / 1_000_000) * rate.output;
-  return Number(cost.toFixed(6));
+/** Limite atingido (HTTP 429). `retryAfterSeconds` vem do provedor ou vale 60. */
+export class RateLimitError extends Error {
+  readonly retryAfterSeconds: number;
+  constructor(message: string, retryAfterSeconds = 60) {
+    super(message);
+    this.name = 'RateLimitError';
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
 }
 
-export async function invokeProviderAdapter(input: ProviderTurnInput): Promise<ProviderTurnOutput> {
-  const callId = `call_${crypto.randomUUID()}`;
+/** Chave inválida, sem permissão ou sem acesso à API. */
+export class AuthError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AuthError';
+  }
+}
 
-  if (input.provider === 'anthropic') {
-    const apiKey = process.env.ANTHROPIC_API_KEY;
-    if (!apiKey) throw new Error('ANTHROPIC_API_KEY ausente no servidor');
+/** O modelo pedido não existe (ou foi aposentado) neste provedor. */
+export class ModelNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ModelNotFoundError';
+  }
+}
 
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
+/** Qualquer outro erro do provedor (inclui sem créditos e sobrecarga). */
+export class ProviderError extends Error {
+  readonly status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = 'ProviderError';
+    this.status = status;
+  }
+}
+
+function parseRetryAfter(res: Response): number {
+  const raw = res.headers.get('retry-after');
+  if (raw) {
+    const seconds = Number.parseInt(raw, 10);
+    if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds, 3600);
+  }
+  const ms = res.headers.get('retry-after-ms');
+  if (ms) {
+    const seconds = Math.ceil(Number.parseInt(ms, 10) / 1000);
+    if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds, 3600);
+  }
+  return 60;
+}
+
+async function readBodyText(res: Response): Promise<string> {
+  try {
+    const text = await res.text();
+    return text.slice(0, 500);
+  } catch {
+    return '';
+  }
+}
+
+function mentionsModel(text: string): boolean {
+  return /model/i.test(text);
+}
+
+/** Converte um erro lançado por `invoke` num código curto para gravar em `usage_events`. */
+export function errorCodeOf(err: unknown): string {
+  if (err instanceof RateLimitError) return 'rate_limit';
+  if (err instanceof AuthError) return 'auth';
+  if (err instanceof ModelNotFoundError) return 'model_not_found';
+  if (err instanceof ProviderError) {
+    if (err.status === 402) return 'no_credits';
+    return 'provider';
+  }
+  return 'provider';
+}
+
+/** Mensagem curta em pt-BR para cada código de erro (usada na tela). */
+export function translateErrorCode(code: string): string {
+  switch (code) {
+    case 'rate_limit':
+      return 'Limite atingido (429). Aguarde o cooldown terminar e tente de novo.';
+    case 'auth':
+      return 'Chave inválida ou sem permissão. Confira a chave cadastrada.';
+    case 'model_not_found':
+      return 'Modelo não encontrado. Confira o nome do modelo no painel do provedor.';
+    case 'no_credits':
+      return 'Sem créditos no provedor. Recarregue ou use outra chave.';
+    case 'secret_missing':
+      return 'Falta configurar KEYS_ENCRYPTION_SECRET na Vercel.';
+    case 'disabled':
+      return 'Este agente está pausado. Retome para testar.';
+    case 'timeout':
+      return 'A resposta demorou demais (limite de 10 segundos). Tente de novo.';
+    default:
+      return 'O provedor devolveu um erro. Tente de novo em alguns instantes.';
+  }
+}
+
+async function callAnthropic(agent: AgentConfig, input: InvokeInput): Promise<InvokeResult> {
+  const system = input.system
+    ? input.system + (input.jsonSchema ? ' Responda apenas com JSON válido.' : '')
+    : undefined;
+  let res: Response;
+  try {
+    res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-api-key': apiKey,
+        'x-api-key': agent.apiKey,
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify({
-        model: input.modelName,
+        model: agent.modelName,
         max_tokens: input.maxOutputTokens ?? 4096,
-        system: input.systemPrompt,
-        messages: [{ role: 'user', content: input.userPrompt }],
+        ...(system ? { system } : {}),
+        messages: input.messages.map((m) => ({ role: m.role, content: m.content })),
       }),
     });
-
-    if (res.status === 429) {
-      throw new ProviderRateLimitError(input.agentId, 60);
-    }
-    if (!res.ok) {
-      throw new Error(`Anthropic HTTP ${res.status}: ${await res.text()}`);
-    }
-
-    const data = await res.json();
-    const inputTokens = data.usage?.input_tokens ?? 0;
-    const outputTokens = data.usage?.output_tokens ?? 0;
-    const text = data.content?.[0]?.text ?? '';
-
-    return {
-      rawText: text,
-      inputTokens,
-      outputTokens,
-      cachedTokens: data.usage?.cache_read_input_tokens ?? 0,
-      costUsd: estimateCostUsd(input.modelName, inputTokens, outputTokens),
-      providerCallId: data.id ?? callId,
-    };
+  } catch {
+    throw new ProviderError('Falha de conexão com a Anthropic.');
   }
 
-  if (input.provider === 'openai') {
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) throw new Error('OPENAI_API_KEY ausente no servidor');
+  if (res.status === 429) {
+    throw new RateLimitError(
+      `Limite atingido na Anthropic (agente ${agent.displayName}).`,
+      parseRetryAfter(res)
+    );
+  }
+  if (!res.ok) {
+    const body = await readBodyText(res);
+    let errType = '';
+    try {
+      errType = (JSON.parse(body).error?.type as string) ?? '';
+    } catch {
+      /* corpo não é JSON; usa o status */
+    }
+    if (res.status === 401 || res.status === 403 || errType === 'authentication_error') {
+      throw new AuthError('Chave da Anthropic inválida ou sem permissão.');
+    }
+    if (res.status === 404 || errType === 'not_found_error') {
+      throw new ModelNotFoundError(
+        `Modelo "${agent.modelName}" não encontrado na Anthropic.`
+      );
+    }
+    throw new ProviderError(`Anthropic devolveu HTTP ${res.status}. ${body}`, res.status);
+  }
 
-    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+  const data = await res.json();
+  const text = Array.isArray(data.content)
+    ? data.content
+        .filter((b: { type?: string }) => b.type === 'text')
+        .map((b: { text?: string }) => b.text ?? '')
+        .join('')
+    : '';
+  return {
+    text,
+    usage: {
+      inputTokens: data.usage?.input_tokens ?? 0,
+      outputTokens: data.usage?.output_tokens ?? 0,
+    },
+    raw: data,
+  };
+}
+
+async function callGoogle(agent: AgentConfig, input: InvokeInput): Promise<InvokeResult> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    agent.modelName
+  )}:generateContent`;
+  const contents = input.messages.map((m) => ({
+    role: m.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: m.content }],
+  }));
+  const generationConfig: Record<string, unknown> = {};
+  if (input.maxOutputTokens) generationConfig.maxOutputTokens = input.maxOutputTokens;
+  if (input.jsonSchema) {
+    generationConfig.responseMimeType = 'application/json';
+    if (typeof input.jsonSchema === 'object' && input.jsonSchema !== null) {
+      generationConfig.responseSchema = input.jsonSchema;
+    }
+  }
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': agent.apiKey },
+      body: JSON.stringify({
+        ...(input.system
+          ? { systemInstruction: { parts: [{ text: input.system }] } }
+          : {}),
+        contents,
+        generationConfig,
+      }),
+    });
+  } catch {
+    throw new ProviderError('Falha de conexão com o Google Gemini.');
+  }
+
+  if (res.status === 429) {
+    throw new RateLimitError(
+      `Limite atingido no Google Gemini (agente ${agent.displayName}).`,
+      parseRetryAfter(res)
+    );
+  }
+  if (!res.ok) {
+    const body = await readBodyText(res);
+    let errStatus = '';
+    let errMessage = '';
+    try {
+      const parsed = JSON.parse(body).error ?? {};
+      errStatus = (parsed.status as string) ?? '';
+      errMessage = (parsed.message as string) ?? '';
+    } catch {
+      /* corpo não é JSON; usa o status */
+    }
+    if (errStatus === 'UNAUTHENTICATED' || /API key not valid/i.test(errMessage)) {
+      throw new AuthError('Chave do Google Gemini inválida.');
+    }
+    if (errStatus === 'PERMISSION_DENIED') {
+      throw new AuthError('Chave do Google Gemini sem permissão para este modelo.');
+    }
+    if (errStatus === 'NOT_FOUND' || res.status === 404) {
+      throw new ModelNotFoundError(
+        `Modelo "${agent.modelName}" não encontrado no Google Gemini.`
+      );
+    }
+    throw new ProviderError(`Google Gemini devolveu HTTP ${res.status}. ${body}`, res.status);
+  }
+
+  const data = await res.json();
+  const text = Array.isArray(data.candidates?.[0]?.content?.parts)
+    ? data.candidates[0].content.parts.map((p: { text?: string }) => p.text ?? '').join('')
+    : '';
+  return {
+    text,
+    usage: {
+      inputTokens: data.usageMetadata?.promptTokenCount ?? 0,
+      outputTokens: data.usageMetadata?.candidatesTokenCount ?? 0,
+    },
+    raw: data,
+  };
+}
+
+async function callOpenAiCompatible(
+  agent: AgentConfig,
+  input: InvokeInput
+): Promise<InvokeResult> {
+  const baseUrl = (agent.baseUrl ?? '').replace(/\/+$/, '');
+  if (!baseUrl) {
+    throw new ProviderError('Este agente não tem base_url configurada.');
+  }
+  const messages: { role: string; content: string }[] = [];
+  if (input.system) messages.push({ role: 'system', content: input.system });
+  for (const m of input.messages) messages.push({ role: m.role, content: m.content });
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        authorization: `Bearer ${apiKey}`,
+        authorization: `Bearer ${agent.apiKey}`,
       },
       body: JSON.stringify({
-        model: input.modelName,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: input.systemPrompt },
-          { role: 'user', content: input.userPrompt },
-        ],
+        model: agent.modelName,
+        ...(input.maxOutputTokens ? { max_tokens: input.maxOutputTokens } : {}),
+        ...(input.jsonSchema ? { response_format: { type: 'json_object' } } : {}),
+        messages,
       }),
     });
-
-    if (res.status === 429) {
-      throw new ProviderRateLimitError(input.agentId, 60);
-    }
-    if (!res.ok) {
-      throw new Error(`OpenAI HTTP ${res.status}: ${await res.text()}`);
-    }
-
-    const data = await res.json();
-    const inputTokens = data.usage?.prompt_tokens ?? 0;
-    const outputTokens = data.usage?.completion_tokens ?? 0;
-    const text = data.choices?.[0]?.message?.content ?? '';
-
-    return {
-      rawText: text,
-      inputTokens,
-      outputTokens,
-      cachedTokens: data.usage?.prompt_tokens_details?.cached_tokens ?? 0,
-      costUsd: estimateCostUsd(input.modelName, inputTokens, outputTokens),
-      providerCallId: data.id ?? callId,
-    };
+  } catch {
+    throw new ProviderError('Falha de conexão com o provedor.');
   }
 
-  if (input.provider === 'google') {
-    const apiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
-    if (!apiKey) throw new Error('GOOGLE_GENERATIVE_AI_API_KEY ausente no servidor');
-
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      input.modelName
-    )}:generateContent`;
-
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-goog-api-key': apiKey },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: input.systemPrompt }] },
-        contents: [{ role: 'user', parts: [{ text: input.userPrompt }] }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-        },
-      }),
-    });
-
-    if (res.status === 429) {
-      throw new ProviderRateLimitError(input.agentId, 60);
+  if (res.status === 429) {
+    throw new RateLimitError(
+      `Limite atingido no provedor (agente ${agent.displayName}).`,
+      parseRetryAfter(res)
+    );
+  }
+  if (!res.ok) {
+    const body = await readBodyText(res);
+    let errMessage = '';
+    let errCode = '';
+    try {
+      const parsed = JSON.parse(body).error ?? {};
+      errMessage = (parsed.message as string) ?? '';
+      errCode = (parsed.code as string) ?? '';
+    } catch {
+      /* corpo não é JSON; usa o status */
     }
-    if (!res.ok) {
-      throw new Error(`Gemini HTTP ${res.status}: ${await res.text()}`);
+    if (
+      res.status === 401 ||
+      errCode === 'invalid_api_key' ||
+      /incorrect api key|invalid api key/i.test(errMessage)
+    ) {
+      throw new AuthError('Chave inválida ou sem permissão neste provedor.');
     }
-
-    const data = await res.json();
-    const inputTokens = data.usageMetadata?.promptTokenCount ?? 0;
-    const outputTokens = data.usageMetadata?.candidatesTokenCount ?? 0;
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-
-    return {
-      rawText: text,
-      inputTokens,
-      outputTokens,
-      cachedTokens: data.usageMetadata?.cachedContentTokenCount ?? 0,
-      costUsd: estimateCostUsd(input.modelName, inputTokens, outputTokens),
-      providerCallId: callId,
-    };
+    if (
+      res.status === 404 ||
+      errCode === 'model_not_found' ||
+      (res.status === 400 && mentionsModel(errMessage))
+    ) {
+      throw new ModelNotFoundError(
+        `Modelo "${agent.modelName}" não encontrado neste provedor.`
+      );
+    }
+    if (res.status === 402) {
+      throw new ProviderError('Sem créditos neste provedor.', 402);
+    }
+    throw new ProviderError(`Provedor devolveu HTTP ${res.status}. ${body}`, res.status);
   }
 
-  throw new Error(`Provedor não suportado: ${input.provider}`);
+  const data = await res.json();
+  const text = data.choices?.[0]?.message?.content ?? '';
+  return {
+    text: typeof text === 'string' ? text : '',
+    usage: {
+      inputTokens: data.usage?.prompt_tokens ?? 0,
+      outputTokens: data.usage?.completion_tokens ?? 0,
+    },
+    raw: data,
+  };
 }
 
-export class ProviderRateLimitError extends Error {
-  constructor(
-    public readonly agentId: string,
-    public readonly cooldownSeconds: number
-  ) {
-    super(`Rate limit 429 no agente ${agentId} (cooldown ${cooldownSeconds}s)`);
-    this.name = 'ProviderRateLimitError';
-  }
+/**
+ * Chama o provedor do agente e devolve o texto com os tokens REAIS da resposta.
+ * Lança RateLimitError, AuthError, ModelNotFoundError ou ProviderError.
+ */
+export async function invoke(agent: AgentConfig, input: InvokeInput): Promise<InvokeResult> {
+  if (agent.providerKind === 'anthropic') return callAnthropic(agent, input);
+  if (agent.providerKind === 'google') return callGoogle(agent, input);
+  if (agent.providerKind === 'openai_compatible') return callOpenAiCompatible(agent, input);
+  throw new ProviderError(`Provedor não suportado: ${agent.providerKind}`);
 }

@@ -4,7 +4,7 @@ import { guardApi } from '@/lib/auth/server';
 import { isGateActive } from '@/lib/auth/config';
 import { runOnProject } from '@/lib/projects/store';
 import { selectNextAvailableAgent, AgentContext } from '@/lib/state-machine/task-state-machine';
-import { invokeProviderAdapter, ProviderRateLimitError } from '@/lib/providers/adapters';
+import { invoke, RateLimitError, type AgentConfig } from '@/lib/providers/adapters';
 
 /**
  * Rota de execução de 1 turno de agente.
@@ -96,28 +96,56 @@ async function handleTurn(state: StudioProjectState, action: TurnAction) {
       });
     }
 
-    // Modo Live com chaves reais
+    // Modo Live com chaves reais.
+    // Provisório (Fase 4 troca pelos agentes de `ai_agents`): a chave ainda
+    // vem das variáveis de ambiente antigas, por provedor.
     const mode = process.env.STUDIO_RUNTIME_MODE ?? 'demo';
     if (mode === 'live') {
       const agentMeta = state.agents.find((a) => a.id === chosen.id)!;
+      const providerKind =
+        agentMeta.provider === 'openai'
+          ? 'openai_compatible'
+          : (agentMeta.provider as 'anthropic' | 'google');
+      const apiKey =
+        providerKind === 'anthropic'
+          ? process.env.ANTHROPIC_API_KEY
+          : providerKind === 'google'
+            ? process.env.GOOGLE_GENERATIVE_AI_API_KEY
+            : process.env.OPENAI_API_KEY;
+      if (!apiKey) {
+        return NextResponse.json(
+          { error: `Falta a chave do provedor ${providerKind} no servidor.` },
+          { status: 503 }
+        );
+      }
+      const agentConfig: AgentConfig = {
+        id: agentMeta.id,
+        displayName: agentMeta.displayName,
+        providerKind,
+        baseUrl: providerKind === 'openai_compatible' ? 'https://api.openai.com/v1' : null,
+        modelName: agentMeta.modelName,
+        apiKey,
+      };
       try {
-        const result = await invokeProviderAdapter({
-          agentId: agentMeta.id,
-          provider: agentMeta.provider,
-          modelName: agentMeta.modelName,
-          systemPrompt: `Você é um agente de desenvolvimento de jogos HTML5 em uma equipe multi-IA. Siga estritamente as invariantes: ${state.invariants.join('; ')}. Retorne JSON válido conforme AgentCheckpointV2.`,
-          userPrompt: `Tarefa: ${nextTask.title}
+        const result = await invoke(agentConfig, {
+          system: `Você é um agente de desenvolvimento de jogos HTML5 em uma equipe multi-IA. Siga estritamente as invariantes: ${state.invariants.join('; ')}. Retorne JSON válido conforme AgentCheckpointV2.`,
+          messages: [
+            {
+              role: 'user',
+              content: `Tarefa: ${nextTask.title}
 Descrição: ${nextTask.description}
 Contrato: ${JSON.stringify(nextTask.interfaceContract)}
 Arquivos atuais: ${JSON.stringify(state.files.map((f) => ({ path: f.path, version: f.currentVersion, content: f.content })))}`,
+            },
+          ],
         });
 
         return NextResponse.json({
           liveRawOutput: result,
-          message: `Resposta real recebida de ${agentMeta.displayName} (${result.inputTokens + result.outputTokens} tokens).`,
+          message: `Resposta real recebida de ${agentMeta.displayName} (${result.usage.inputTokens + result.usage.outputTokens} tokens).`,
         });
       } catch (err) {
-        if (err instanceof ProviderRateLimitError) {
+        if (err instanceof RateLimitError) {
           return NextResponse.json({ error: err.message }, { status: 429 });
         }
         throw err;
