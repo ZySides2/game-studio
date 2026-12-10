@@ -88,11 +88,12 @@ export const API_PRESETS: ApiPreset[] = [
     label: 'Mistral',
     providerKind: 'openai_compatible',
     baseUrl: 'https://api.mistral.ai/v1',
-    // Modelo base/padrão da Mistral (rápido, no plano grátis Experiment).
-    // O maior é mistral-large-latest (hoje Large 4); para código,
-    // codestral-latest. Verificado em 10/12/2026.
+    // PAGO: desde dez/2026 o modo Free da Mistral não inclui uso da API
+    // (HTTP 402, código 2314). Para usar: créditos pré-pagos (pay-as-you-go)
+    // ou plano Pro/Team. Modelo base: mistral-small-latest; maior:
+    // mistral-large-latest (hoje Large 4); código: codestral-latest.
     modelSuggestion: 'mistral-small-latest',
-    modelHint: 'Base: mistral-small-latest. Maior: mistral-large-latest. Código: codestral-latest.',
+    modelHint: 'Pago: precisa de créditos pré-pagos. Base: mistral-small-latest. Maior: mistral-large-latest.',
   },
   {
     key: 'xai',
