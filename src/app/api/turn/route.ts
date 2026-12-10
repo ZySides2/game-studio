@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { StudioProjectState } from '@/lib/types';
 import { guardApi } from '@/lib/auth/server';
+import { isGateActive } from '@/lib/auth/config';
+import { runOnProject } from '@/lib/projects/store';
 import { selectNextAvailableAgent, AgentContext } from '@/lib/state-machine/task-state-machine';
 import { invokeProviderAdapter, ProviderRateLimitError } from '@/lib/providers/adapters';
 
@@ -11,18 +13,10 @@ import { invokeProviderAdapter, ProviderRateLimitError } from '@/lib/providers/a
  * - Em STUDIO_RUNTIME_MODE=demo (ou sem chaves): executa o passo determinístico real do Pong
  *   para validar toda a arquitetura no navegador/celular.
  */
-export async function POST(req: NextRequest) {
-  const denied = await guardApi();
-  if (denied) return denied;
+type TurnAction = 'run_next_turn' | 'simulate_429' | 'simulate_85_handoff';
 
+async function handleTurn(state: StudioProjectState, action: TurnAction) {
   try {
-    const body = await req.json();
-    const state: StudioProjectState = body.state;
-    const action: 'run_next_turn' | 'simulate_429' | 'simulate_85_handoff' = body.action ?? 'run_next_turn';
-
-    if (!state) {
-      return NextResponse.json({ error: 'Estado do projeto ausente' }, { status: 400 });
-    }
 
     const now = new Date();
     const nextTask = state.tasks.find((t) => {
@@ -553,4 +547,36 @@ requestAnimationFrame(loop);
       { status: 500 }
     );
   }
+}
+
+export async function POST(req: NextRequest) {
+  const denied = await guardApi();
+  if (denied) return denied;
+
+  let body: { projectId?: string; state?: StudioProjectState; action?: string };
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: 'Corpo da requisição inválido.' }, { status: 400 });
+  }
+
+  const allowedActions: TurnAction[] = ['run_next_turn', 'simulate_429', 'simulate_85_handoff'];
+  const action = (body.action ?? 'run_next_turn') as TurnAction;
+  if (!allowedActions.includes(action)) {
+    return NextResponse.json({ error: 'Ação inválida.' }, { status: 400 });
+  }
+
+  // Projeto salvo: o estado vem do banco, nunca do navegador.
+  if (body.projectId) {
+    return runOnProject(body.projectId, (state) => handleTurn(state, action));
+  }
+
+  // Sem projeto salvo: só vale no demo aberto (sem login configurado).
+  if (isGateActive()) {
+    return NextResponse.json({ error: 'projectId é obrigatório.' }, { status: 400 });
+  }
+  if (!body.state) {
+    return NextResponse.json({ error: 'Estado do projeto ausente' }, { status: 400 });
+  }
+  return handleTurn(body.state, action);
 }

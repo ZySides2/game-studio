@@ -1,7 +1,30 @@
 import { cookies } from 'next/headers';
 import { NextResponse } from 'next/server';
-import { createServerClient } from '@supabase/ssr';
+import { createServerClient, type CookieOptions } from '@supabase/ssr';
 import { isEmailAllowed, isGateActive } from '@/lib/auth/config';
+
+function createClientFromCookies(
+  url: string,
+  anonKey: string,
+  cookieStore: Awaited<ReturnType<typeof cookies>>
+) {
+  return createServerClient(url, anonKey, {
+    cookies: {
+      getAll() {
+        return cookieStore.getAll();
+      },
+      setAll(cookiesToSet: { name: string; value: string; options: CookieOptions }[]) {
+        try {
+          cookiesToSet.forEach(({ name, value, options }) =>
+            cookieStore.set(name, value, options)
+          );
+        } catch {
+          // Server Components não gravam cookies; o middleware renova a sessão.
+        }
+      },
+    },
+  });
+}
 
 /** E-mail do usuário logado (ou null). Uso em Server Components e rotas de API. */
 export async function getCurrentUserEmail(): Promise<string | null> {
@@ -10,21 +33,29 @@ export async function getCurrentUserEmail(): Promise<string | null> {
   if (!url || !anonKey) return null;
 
   const cookieStore = await cookies();
-  const supabase = createServerClient(url, anonKey, {
-    cookies: {
-      getAll() {
-        return cookieStore.getAll();
-      },
-      setAll() {
-        // Server Components não gravam cookies; o middleware renova a sessão.
-      },
-    },
-  });
-
+  const supabase = createClientFromCookies(url, anonKey, cookieStore);
   const {
     data: { user },
   } = await supabase.auth.getUser();
   return user?.email ?? null;
+}
+
+/**
+ * Cliente do Supabase que age COMO o usuário logado (as regras de segurança do banco
+ * valem para ele). Devolve null se não houver login válido ou se o e-mail não for permitido.
+ */
+export async function getUserClient() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !anonKey) return null;
+
+  const cookieStore = await cookies();
+  const supabase = createClientFromCookies(url, anonKey, cookieStore);
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user || !isEmailAllowed(user.email)) return null;
+  return { supabase, user };
 }
 
 /**

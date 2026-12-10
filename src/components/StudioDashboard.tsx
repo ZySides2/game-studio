@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
+import Link from 'next/link';
 import { StudioProjectState } from '@/lib/types';
 import { createInitialDemoState } from '@/lib/demo-seed';
 import { GamePreviewSandbox } from '@/components/GamePreviewSandbox';
@@ -10,6 +11,7 @@ import {
   BatteryWarning,
   Undo2,
   RotateCcw,
+  ArrowLeft,
   Cpu,
   FileCode2,
   ListChecks,
@@ -20,14 +22,33 @@ import {
 
 type MobileTab = 'preview' | 'tasks' | 'files' | 'checkpoints';
 
-export function StudioDashboard() {
-  const [state, setState] = useState<StudioProjectState>(() => createInitialDemoState());
+interface StudioDashboardProps {
+  /** Quando existe, o projeto está salvo no Supabase e o servidor guarda o estado. */
+  projectId?: string;
+  initialState?: StudioProjectState;
+}
+
+export function StudioDashboard({ projectId, initialState }: StudioDashboardProps) {
+  const [state, setState] = useState<StudioProjectState>(
+    () => initialState ?? createInitialDemoState()
+  );
   const [activeTab, setActiveTab] = useState<MobileTab>('preview');
   const [selectedFilePath, setSelectedFilePath] = useState<string>('src/main.js');
   const [loading, setLoading] = useState(false);
   const [banner, setBanner] = useState<string | null>(
-    'Modo Demo ativo: execute turnos para ver Gemini, Claude e GPT construírem o Pong e alternarem sob erro 429.'
+    projectId
+      ? 'Projeto salvo. Cada turno é gravado no banco: pode fechar e voltar depois. (Modo demo: o jogo ainda é o Pong de exemplo.)'
+      : 'Modo Demo ativo: execute turnos para ver Gemini, Claude e GPT construírem o Pong e alternarem sob erro 429.'
   );
+
+  async function reloadFromServer() {
+    if (!projectId) return;
+    const res = await fetch(`/api/projects/${projectId}`);
+    if (res.ok) {
+      const data = await res.json();
+      if (data.state) setState(data.state);
+    }
+  }
 
   async function triggerTurn(action: 'run_next_turn' | 'simulate_429' | 'simulate_85_handoff') {
     setLoading(true);
@@ -35,11 +56,12 @@ export function StudioDashboard() {
       const res = await fetch('/api/turn', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ state, action }),
+        body: JSON.stringify(projectId ? { projectId, action } : { state, action }),
       });
       const data = await res.json();
       if (!res.ok) {
         setBanner(`Erro: ${data.error ?? 'Falha na operação'}`);
+        if (res.status === 409) await reloadFromServer();
         return;
       }
       if (data.state) {
@@ -59,11 +81,12 @@ export function StudioDashboard() {
       const res = await fetch('/api/rollback', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ state }),
+        body: JSON.stringify(projectId ? { projectId } : { state }),
       });
       const data = await res.json();
       if (!res.ok) {
         setBanner(`Erro no rollback: ${data.error}`);
+        if (res.status === 409) await reloadFromServer();
         return;
       }
       setState(data.state);
@@ -90,6 +113,15 @@ export function StudioDashboard() {
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2">
           <div>
             <div className="flex items-center gap-2">
+              {projectId && (
+                <Link
+                  href="/"
+                  title="Voltar aos projetos"
+                  className="rounded-lg border border-slate-800 bg-slate-900 p-1.5 text-slate-300 hover:bg-slate-800"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </Link>
+              )}
               <Gamepad2 className="h-5 w-5 text-sky-400" />
               <h1 className="text-base font-bold tracking-tight">{state.name}</h1>
               <span className="rounded-full bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-sky-300">
@@ -106,13 +138,15 @@ export function StudioDashboard() {
                 ${state.totalCostUsd.toFixed(4)}
               </span>
             </div>
-            <button
-              onClick={handleResetDemo}
-              title="Reiniciar Demo"
-              className="rounded-lg border border-slate-800 bg-slate-900 p-2 text-slate-300 hover:bg-slate-800"
-            >
-              <RotateCcw className="h-4 w-4" />
-            </button>
+            {!projectId && (
+              <button
+                onClick={handleResetDemo}
+                title="Reiniciar Demo"
+                className="rounded-lg border border-slate-800 bg-slate-900 p-2 text-slate-300 hover:bg-slate-800"
+              >
+                <RotateCcw className="h-4 w-4" />
+              </button>
+            )}
           </div>
         </div>
       </header>

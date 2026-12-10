@@ -1,18 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { StudioProjectState } from '@/lib/types';
 import { guardApi } from '@/lib/auth/server';
+import { isGateActive } from '@/lib/auth/config';
+import { runOnProject } from '@/lib/projects/store';
 
 /**
  * Rota de Rollback Compensatório (1 clique).
  * Nunca apaga histórico: cria uma nova versão compensatória para cada arquivo
  * e incrementa lease_epoch para invalidar respostas atrasadas.
  */
-export async function POST(req: NextRequest) {
-  const denied = await guardApi();
-  if (denied) return denied;
-
+async function handleRollback(state: StudioProjectState) {
   try {
-    const { state } = (await req.json()) as { state: StudioProjectState };
     if (!state || state.checkpoints.length <= 1) {
       return NextResponse.json(
         { error: 'Não há turno anterior para desfazer além do estado inicial.' },
@@ -105,4 +103,27 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
+}
+
+export async function POST(req: NextRequest) {
+  const denied = await guardApi();
+  if (denied) return denied;
+
+  let body: { projectId?: string; state?: StudioProjectState };
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: 'Corpo da requisição inválido.' }, { status: 400 });
+  }
+
+  if (body.projectId) {
+    return runOnProject(body.projectId, (state) => handleRollback(state));
+  }
+  if (isGateActive()) {
+    return NextResponse.json({ error: 'projectId é obrigatório.' }, { status: 400 });
+  }
+  if (!body.state) {
+    return NextResponse.json({ error: 'Estado do projeto ausente' }, { status: 400 });
+  }
+  return handleRollback(body.state);
 }
