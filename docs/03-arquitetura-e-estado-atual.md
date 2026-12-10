@@ -1,6 +1,6 @@
 # Arquitetura e estado atual do código
 
-Atualizado em 10/12/2026 (Fase 1 do briefing v2 concluída).
+Atualizado em 10/12/2026 (Fases 1 e 2 do briefing v2 concluídas).
 
 Stack: Next.js 15 (App Router) + Tailwind + Supabase (Auth e Postgres) + Vercel. Next fixado em **15.1.11** (versões anteriores foram bloqueadas pela Vercel por vulnerabilidade, CVE-2025-66478).
 
@@ -21,15 +21,20 @@ Stack: Next.js 15 (App Router) + Tailwind + Supabase (Auth e Postgres) + Vercel.
 - `src/components/StudioDashboard.tsx` — página do jogo: cabeçalho com nome, custo da sessão e agente trabalhando agora (bolinha pulsante); abas Preview · Pedidos · Equipe · Tarefas · Arquivos. Pedidos e Equipe são “em breve” nesta fase. Sem tarefas, os controles de turno somem e aparece o aviso do planejador (Fase 4). A aba antiga de Checkpoints saiu da tela; os dados continuam no estado e o rollback continua funcionando.
 - `src/components/GamePreviewSandbox.tsx` — preview no iframe isolado; o harness mede erros de console, canvas, frames e input simulado.
 - `src/app/api/projects` (GET lista, POST cria; POST aceita `example: false`) e `.../[id]` (GET, DELETE).
+- `src/app/api/agents` (GET lista com uso de hoje, POST cria) e `.../[id]` (PATCH edita, DELETE apaga) e `.../[id]/test` (POST testa com prompt mínimo, grava `usage_events` com `kind = 'teste'`, `maxDuration = 10`). Rotas de agentes nunca devolvem `api_key_enc`.
+- `src/app/apis/page.tsx` — página servidora que carrega os agentes e o uso de hoje; `src/components/ApisManager.tsx` — lista, formulário com presets, botão Testar, pausar/retomar, apagar com dois toques e kill switch (pausar/retomar tudo).
+- `src/lib/crypto/keys.ts` — AES-256-GCM com o segredo `KEYS_ENCRYPTION_SECRET` (32 bytes em base64, só variável de ambiente do servidor). Formato `v1.` + base64(iv || tag || texto). Sem o segredo, lança `KeysSecretMissingError` com mensagem amigável; nada quebra o build.
+- `src/lib/agents/store.ts` — acesso a `ai_agents` e `usage_events` (selects com lista explícita de colunas, sem `api_key_enc`), `recordUsageEvent`, uso de hoje no fuso America/Sao_Paulo e `attachTodayUsage` (status: disponível, aviso 85%, esgotado, cooldown, pausado). `src/lib/agents/presets.ts` — presets que só pré-preenchem (Anthropic, Google Gemini, OpenAI, Groq, DeepSeek, OpenRouter, Mistral, xAI, Personalizado) com sugestões de modelo conferidas em 10/12/2026. `src/lib/agents/validate.ts` — validação dos formulários de agente.
 - `src/app/api/turn/route.ts` — executa 1 turno. `src/app/api/rollback/route.ts` — desfaz o último turno.
 - `src/lib/projects/store.ts` — acesso à tabela `studio_projects` e `runOnProject()` (carrega do banco, roda a operação, salva com controle de versão otimista; conflito → 409). `listProjects` devolve `coverDataUrl` e as IAs que trabalharam (tokens usados > 0); se a coluna `cover_data_url` ainda não existe (migração 002 pendente), volta ao select antigo para a biblioteca não quebrar. `createProject` aceita `example`: `true` cria o Pong de demonstração; `false` cria um estado vazio (`createEmptyProjectState`, em `src/lib/demo-seed.ts`) com o pedido guardado e nenhuma tarefa.
 - `src/lib/state-machine/task-state-machine.ts` — regras puras: seleção justa de agente, 429, handoff a 85%, tentativas, estratégia obrigatória, lease + fencing token (`leaseEpoch`).
-- `src/lib/providers/adapters.ts` — adaptadores Anthropic/OpenAI/Google (a chave do Gemini vai por header `x-goog-api-key`). **Preços e nomes de modelo estão desatualizados.** Refatoração prevista na Fase 2.
+- `src/lib/providers/adapters.ts` — `invoke(agent, { system, messages, maxOutputTokens, jsonSchema? })` com três adaptadores (`anthropic`, `google`, `openai_compatible`) e erros tipados (`RateLimitError`, `AuthError`, `ModelNotFoundError`, `ProviderError`). **Sem preços nem nomes de modelo hardcodados.** A rota de turno live ainda usa as chaves antigas de variáveis de ambiente; a Fase 4 troca pelos agentes de `ai_agents`.
 - `src/lib/demo-seed.ts` — estado inicial de demonstração (Pong em 3 fatias) e `createEmptyProjectState()` (jogo sem exemplo).
 - `src/lib/harness/bundler.ts` — monta o jogo e roda no iframe isolado.
 - `supabase/schema_v2.sql`, `supabase/rpcs_v2.sql` — schema relacional completo com RPCs (já executados no Supabase do usuário, **ainda não usados pelo código**).
 - `supabase/studio_projects.sql` — tabela simples usada de fato hoje (um registro por projeto, estado inteiro em JSON). Inclui os GRANTs para `authenticated` (sem eles, o Supabase devolve “permission denied for table studio_projects”).
-- `supabase/migrations/002_v2.sql` — migração da v2: coluna `cover_data_url` em `studio_projects` + tabelas `ai_agents`, `usage_events`, `chat_messages`, com RLS e GRANTs. Idempotente. **Ainda não rodada no Supabase do usuário (Fase 2).**
+- `src/app/uso` e `src/app/papo` — ainda páginas “em breve” (Fase 3).
+- `supabase/migrations/002_v2.sql` — migração da v2: coluna `cover_data_url` em `studio_projects` + tabelas `ai_agents`, `usage_events`, `chat_messages`, com RLS e GRANTs. Idempotente. **Rodada pela usuária no Supabase em 10/12/2026; o site confirmou “Rodando perfeitamente”.**
 - `contracts/` — JSON Schema do checkpoint v2 e exemplo.
 
 ## Como a persistência funciona hoje (decisão provisória)
@@ -48,5 +53,5 @@ Com `STUDIO_RUNTIME_MODE=live`, `/api/turn` só chama o provedor e devolve a res
 ## Segurança
 - Site privado por login; APIs exigem usuário permitido; chaves de provedores só em variáveis de ambiente do servidor; nunca no navegador.
 - Chave do Supabase no cliente é a **publishable key** (pública por design). **Não** usar a secret/service role no app por enquanto.
+- Chaves de APIs cadastradas são cifradas no servidor (AES-256-GCM, segredo `KEYS_ENCRYPTION_SECRET`) e **nenhuma rota devolve o campo cifrado ao navegador**. Se o segredo for perdido ou trocado, as chaves precisam ser recadastradas.
 - O harness roda no mesmo contexto JS do jogo gerado por IA (um jogo malicioso poderia forjar aprovação). Aceitável para uso pessoal; não é fronteira de segurança.
-- Chaves de APIs cadastradas (Fase 2) serão cifradas no servidor (AES-256-GCM, segredo `KEYS_ENCRYPTION_SECRET`) e **nenhuma rota devolve o campo cifrado ao navegador**.

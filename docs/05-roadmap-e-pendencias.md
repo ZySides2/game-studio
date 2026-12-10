@@ -1,6 +1,6 @@
 # Roadmap — próximos passos em ordem
 
-Atualizado em 10/12/2026 (Fase 1 do briefing v2 concluída). O briefing v2 **substitui** este roadmap onde divergir; as fases abaixo são as do briefing, seção 10.
+Atualizado em 10/12/2026 (Fases 1 e 2 do briefing v2 concluídas). O briefing v2 **substitui** este roadmap onde divergir; as fases abaixo são as do briefing, seção 10.
 
 Legenda: [feito], [a fazer]
 
@@ -15,14 +15,15 @@ Legenda: [feito], [a fazer]
 - Documentos 03, 04 e 05 atualizados e copiados para `docs/` no repositório.
 - Validação: abrir o site, ver a grade, criar 2 jogos, entrar e sair de cada um sem perder nada. Typecheck e build passam localmente.
 
-## Fase 2 — APIs [a fazer]
-- Rodar `supabase/migrations/002_v2.sql` no SQL Editor (usuário, uma vez).
-- Criar `KEYS_ENCRYPTION_SECRET` nas variáveis da Vercel (segredo de 32 bytes em base64).
-- `/apis` completo: lista de agentes, formulário com presets (Anthropic, Google Gemini, compatíveis com OpenAI), botão Testar, limite diário, pausa geral.
-- Refatorar `src/lib/providers/adapters.ts` (adaptadores `anthropic`, `google`, `openai_compatible`; erros tipados; gravar `usage_events` com tokens reais).
-- Criptografia das chaves em `src/lib/crypto/keys.ts` (AES-256-GCM).
-- Rotas: `GET/POST /api/agents`, `PATCH/DELETE /api/agents/[id]`, `POST /api/agents/[id]/test`.
-- Validação: cadastra uma chave do Gemini (camada gratuita), toca em Testar e vê “OK”.
+## Fase 2 — APIs [feito]
+- Migração `supabase/migrations/002_v2.sql` rodada pela usuária no SQL Editor (10/12/2026).
+- `KEYS_ENCRYPTION_SECRET` gerado (32 bytes em base64) e entregue à usuária para cadastrar na Vercel.
+- `/apis` completo: lista de agentes (nome, provedor, modelo, …last4, ativo/inativo, uso de hoje em % do limite, status), formulário com presets (Anthropic, Google Gemini, OpenAI, Groq, DeepSeek, OpenRouter, Mistral, xAI, Personalizado), botão Testar, editar, apagar com dois toques, pausar/retomar e kill switch (pausar/retomar tudo).
+- Refatorado `src/lib/providers/adapters.ts` (adaptadores `anthropic`, `google`, `openai_compatible`; erros tipados; sem preços nem modelos hardcodados).
+- Criptografia das chaves em `src/lib/crypto/keys.ts` (AES-256-GCM); nenhuma rota devolve `api_key_enc`.
+- Rotas: `GET/POST /api/agents`, `PATCH/DELETE /api/agents/[id]`, `POST /api/agents/[id]/test` (`maxDuration = 10`, limite do plano Hobby da Vercel).
+- `usage_events` grava tokens reais em todo teste (sucesso e falha); em 429, grava `cooldown_until` no agente.
+- Validação: cadastra uma chave do Gemini (camada gratuita), toca em Testar e vê “OK”. Typecheck e build passam localmente.
 
 ## Fase 3 — Papo e Uso [a fazer]
 - `/papo` com IA real (escolha de quem responde ou “Todos”, máx. 3 por mensagem).
