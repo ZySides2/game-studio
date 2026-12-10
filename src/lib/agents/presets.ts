@@ -79,9 +79,10 @@ export const API_PRESETS: ApiPreset[] = [
     providerKind: 'openai_compatible',
     baseUrl: 'https://api.sambanova.ai/v1',
     // Grátis, sem cartão, mas só 20 req/dia no total (200 mil tokens/dia).
-    // DeepSeek-V3.1 é um ótimo programador. Verificado em 10/12/2026.
-    modelSuggestion: 'DeepSeek-V3.1',
-    modelHint: 'Grátis: DeepSeek-V3.1 (código), Meta-Llama-3.3-70B-Instruct ou gpt-oss-120b. Limite: 20 req/dia.',
+    // DeepSeek-V3.1 e Llama-3.3-70B saíram do SambaCloud em nov/2026;
+    // a própria SambaNova indica GLM-5.3 como substituto do V3.1.
+    modelSuggestion: 'GLM-5.3',
+    modelHint: 'Grátis: GLM-5.3, gpt-oss-120b, MiniMax-M3.1-Flash ou gemma-4-31B-it. Limite: 20 req/dia.',
   },
   {
     key: 'nvidia',
