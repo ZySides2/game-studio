@@ -1,0 +1,106 @@
+/**
+ * Presets de cadastro de API. Cada preset SÓ pré-preenche os campos: o
+ * usuário sempre pode editar tudo, e o modelo é texto livre.
+ *
+ * Sugestões de modelo conferidas em 10/12/2026 nas documentações dos
+ * provedores (modelos mudam com frequência — confira no painel do provedor
+ * se o botão Testar disser que o modelo não existe). Nada aqui é preço nem
+ * limite: preços são informados pelo usuário e o limite é por projeto do
+ * provedor, não por chave.
+ */
+import type { ProviderKind } from '@/lib/providers/adapters';
+
+export interface ApiPreset {
+  key: string;
+  label: string;
+  providerKind: ProviderKind;
+  baseUrl: string;
+  modelSuggestion: string;
+  modelHint: string;
+}
+
+export const API_PRESETS: ApiPreset[] = [
+  {
+    key: 'anthropic',
+    label: 'Anthropic (Claude)',
+    providerKind: 'anthropic',
+    baseUrl: '',
+    modelSuggestion: 'claude-sonnet-5-5',
+    modelHint: 'Confira o nome atual em console.anthropic.com → Models.',
+  },
+  {
+    key: 'google',
+    label: 'Google Gemini',
+    providerKind: 'google',
+    baseUrl: '',
+    modelSuggestion: 'gemini-3.7-flash',
+    modelHint: 'Confira o nome atual no Google AI Studio → Models.',
+  },
+  {
+    key: 'openai',
+    label: 'OpenAI',
+    providerKind: 'openai_compatible',
+    baseUrl: 'https://api.openai.com/v1',
+    modelSuggestion: 'gpt-5.5',
+    modelHint: 'Confira o nome atual em platform.openai.com → Models.',
+  },
+  {
+    key: 'groq',
+    label: 'Groq',
+    providerKind: 'openai_compatible',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    modelSuggestion: 'llama-3.3-70b-versatile',
+    modelHint: 'Confira o nome atual em console.groq.com → Models.',
+  },
+  {
+    key: 'deepseek',
+    label: 'DeepSeek',
+    providerKind: 'openai_compatible',
+    baseUrl: 'https://api.deepseek.com/v1',
+    modelSuggestion: 'deepseek-chat',
+    modelHint: 'Confira o nome atual em platform.deepseek.com → Models.',
+  },
+  {
+    key: 'openrouter',
+    label: 'OpenRouter',
+    providerKind: 'openai_compatible',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    modelSuggestion: 'openai/gpt-5.5',
+    modelHint: 'Confira o nome atual em openrouter.ai → Models.',
+  },
+  {
+    key: 'mistral',
+    label: 'Mistral',
+    providerKind: 'openai_compatible',
+    baseUrl: 'https://api.mistral.ai/v1',
+    modelSuggestion: 'mistral-large-latest',
+    modelHint: 'Confira o nome atual em console.mistral.ai → Models.',
+  },
+  {
+    key: 'xai',
+    label: 'xAI (Grok)',
+    providerKind: 'openai_compatible',
+    baseUrl: 'https://api.x.ai/v1',
+    modelSuggestion: 'grok-4-1-fast-reasoning',
+    modelHint: 'Confira o nome atual em console.x.ai → Models.',
+  },
+  {
+    key: 'custom',
+    label: 'Personalizado (compatível com OpenAI)',
+    providerKind: 'openai_compatible',
+    baseUrl: '',
+    modelSuggestion: '',
+    modelHint: 'Digite a URL base e o nome exato do modelo do provedor.',
+  },
+];
+
+export function providerLabel(providerKind: ProviderKind, baseUrl: string | null): string {
+  if (providerKind === 'anthropic') return 'Anthropic';
+  if (providerKind === 'google') return 'Google Gemini';
+  if (!baseUrl) return 'OpenAI-compatível';
+  try {
+    return new URL(baseUrl).hostname.replace(/^api\./, '');
+  } catch {
+    return 'OpenAI-compatível';
+  }
+}
