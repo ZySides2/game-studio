@@ -32,6 +32,17 @@ export interface AssetSummary {
   kind: AssetKind;
 }
 
+/** Asset como a API devolve (com URL assinada, quando disponível). */
+export interface AssetItem {
+  id: string;
+  path: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: AssetKind;
+  createdAt: string;
+  url: string | null;
+}
+
 export function assetKindFor(path: string, mimeType: string): AssetKind {
   if (mimeType.startsWith('image/')) return 'image';
   if (mimeType === 'application/pdf' || path.toLowerCase().endsWith('.pdf')) return 'pdf';

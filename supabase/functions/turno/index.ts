@@ -20,6 +20,7 @@ import {
 import { runOnProjectEdge } from '../_shared/projects.ts';
 import { insertProjectMessage, type EquipeTag } from '../_shared/chat-project.ts';
 import { runLiveTurn } from '../_shared/turn.ts';
+import { listProjectAssets } from '../_shared/assets.ts';
 
 Deno.serve(async (req) => {
   const opt = handleOptions(req);
@@ -73,12 +74,14 @@ Deno.serve(async (req) => {
   }
 
   const res = await runOnProjectEdge(ctx.supabase, projectId, async (state) => {
+    const assets = await listProjectAssets(ctx.supabase, projectId);
     const result = await runLiveTurn({
       supabase: ctx.supabase,
       ownerId: ctx.user.id,
       state,
       agents,
       auto: body.auto === true,
+      assets,
     });
     return { ok: true as const, ...result };
   });

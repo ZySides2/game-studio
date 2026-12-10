@@ -5,12 +5,13 @@ import Link from 'next/link';
 import { StudioProjectState } from '@/lib/types';
 import { createInitialDemoState } from '@/lib/demo-seed';
 import { GamePreviewSandbox } from '@/components/GamePreviewSandbox';
+import { AssetsPanel } from '@/components/AssetsPanel';
 import { LOOP_CRITERIA_RE } from '@/lib/harness/bundler';
 import { PedidosChat } from '@/components/PedidosChat';
 import { EquipeChat } from '@/components/EquipeChat';
 import { postAi, isEdgeBackend } from '@/lib/ai-backend';
 import { buildGameZip, triggerBlobDownload } from '@/lib/download-zip';
-import type { AssetKind } from '@/lib/assets/types';
+import type { AssetItem } from '@/lib/assets/types';
 import {
   Play,
   AlertOctagon,
@@ -26,16 +27,6 @@ import {
   Users,
   Download,
 } from 'lucide-react';
-
-interface AssetItem {
-  id: string;
-  path: string;
-  mimeType: string;
-  sizeBytes: number;
-  kind: AssetKind;
-  createdAt: string;
-  url: string | null;
-}
 
 type MobileTab = 'preview' | 'pedidos' | 'equipe' | 'tasks' | 'files';
 
@@ -729,6 +720,13 @@ export function StudioDashboard({
 
         {activeTab === 'files' && (
           <section className="space-y-3">
+            {projectId && (
+              <AssetsPanel
+                projectId={projectId}
+                assets={assets}
+                onChanged={() => void fetchAssets()}
+              />
+            )}
             <div className="flex flex-wrap gap-1.5">
               {visibleFiles.map((file) => (
                 <button

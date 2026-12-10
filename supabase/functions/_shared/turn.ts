@@ -39,6 +39,7 @@ import type {
 } from './types.ts';
 import type { EquipeTag } from './chat-project.ts';
 import { extractJson } from './planner.ts';
+import { formatAssetSize, type AssetSummary } from './assets.ts';
 
 export interface EquipeOut {
   agentId: string | null;
@@ -181,7 +182,8 @@ function buildTurnPrompt(
   task: ProjectTask,
   opId: string,
   agentId: string,
-  nextEpoch: number
+  nextEpoch: number,
+  assets: AssetSummary[] = []
 ): { system: string; user: string } {
   let totalChars = 0;
   const filesText = state.files
@@ -209,7 +211,8 @@ O checkpoint segue o schema v2 e TODOS os campos abaixo são obrigatórios — n
 - test_result: objeto com o resultado do seu teste; pode ser {} se você ainda não testou (o teste real roda no navegador depois).
 - risks: array com no máximo 3 strings (pode ser []).
 - instructions_for_successor: no mínimo 15 caracteres, concreta (módulo, função, contrato). Exemplo: "Se o loop travar, revise o requestAnimationFrame em src/main.js mantendo o canvas #game 800x500."
-- Sem mudança: se os arquivos atuais já cumprem todos os critérios da tarefa e não há nada para mudar, devolva files: [] e diga em completed que nada precisou mudar — o teste do navegador vai confirmar. Nunca devolva arquivos com content vazio fingindo mudança.`;
+- Sem mudança: se os arquivos atuais já cumprem todos os critérios da tarefa e não há nada para mudar, devolva files: [] e diga em completed que nada precisou mudar — o teste do navegador vai confirmar. Nunca devolva arquivos com content vazio fingindo mudança.
+- Assets enviados pela usuária: os arquivos listados abaixo em "Assets disponíveis" já existem no projeto, sob assets/. Para usar uma imagem no jogo, carregue com __assetUrl('assets/nome.png') ou referencie o caminho literal 'assets/nome.png' no código/HTML; nunca invente um caminho de asset que não esteja na lista. Carregue imagens com crossOrigin='anonymous'. PDFs são só referência (contexto) — não tente carregar no canvas.`;
   const user = [
     `operation_id: ${opId}`,
     `task_id: ${task.id}`,
@@ -227,6 +230,8 @@ O checkpoint segue o schema v2 e TODOS os campos abaixo são obrigatórios — n
     `Nota do antecessor:\n${predecessorNote(state, task)}`,
     ``,
     `Arquivos atuais:\n${filesText || '(nenhum arquivo ainda — crie index.html e src/main.js)'}`,
+    ``,
+    `Assets disponíveis:\n${assets.length > 0 ? assets.map((a) => `- ${a.path} (${a.mimeType}, ${formatAssetSize(a.sizeBytes)})`).join('\n') : '(nenhum asset enviado — se precisar de uma imagem para o jogo, peça à usuária na Equipe)'}`,
   ].join('\n');
   return { system, user };
 }
@@ -568,6 +573,8 @@ export interface RunLiveTurnInput {
   agents: AgentWithUsage[];
   /** Turno disparado pela continuação automática (só muda a mensagem da Equipe). */
   auto?: boolean;
+  /** Assets do projeto (lista para o prompt do turno). */
+  assets?: AssetSummary[];
 }
 
 /**
@@ -576,7 +583,7 @@ export interface RunLiveTurnInput {
  * Não lança: falhas do provedor viram passagem de bastão e mensagem.
  */
 export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResult> {
-  const { supabase, ownerId, state, agents, auto = false } = input;
+  const { supabase, ownerId, state, agents, auto = false, assets = [] } = input;
   const now = new Date();
   const nowIso = now.toISOString();
 
@@ -675,7 +682,7 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
     modelName: row.modelName,
     apiKey,
   };
-  const { system, user: userPrompt } = buildTurnPrompt(state, nextTask, opId, row.id, nextEpoch);
+  const { system, user: userPrompt } = buildTurnPrompt(state, nextTask, opId, row.id, nextEpoch, assets);
 
   let result;
   try {

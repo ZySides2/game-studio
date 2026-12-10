@@ -12,6 +12,7 @@ import {
 } from '@/lib/agents/store';
 import { insertProjectMessage, type EquipeTag } from '@/lib/chat/project';
 import { runLiveTurn, type EquipeOut } from '@/lib/live/turn';
+import { listProjectAssets } from '@/lib/assets/store';
 
 /**
  * Rota de execução de 1 turno de agente.
@@ -30,6 +31,7 @@ interface LiveContext {
   supabase: NonNullable<Awaited<ReturnType<typeof getUserClient>>>['supabase'];
   ownerId: string;
   agents: AgentWithUsage[];
+  projectId: string;
 }
 
 async function handleTurn(
@@ -84,12 +86,14 @@ async function handleTurn(
           { status: 400 }
         );
       }
+      const assets = await listProjectAssets(live.supabase, live.projectId);
       const result = await runLiveTurn({
         supabase: live.supabase,
         ownerId: live.ownerId,
         state,
         agents: live.agents,
         auto,
+        assets,
       });
       return NextResponse.json({
         state: result.state,
@@ -636,7 +640,7 @@ export async function POST(req: NextRequest) {
           listAgents(ctx.supabase),
           todayUsageByAgent(ctx.supabase, ctx.user.id),
         ]);
-        live = { supabase: ctx.supabase, ownerId: ctx.user.id, agents: attachTodayUsage(all, usedToday) };
+        live = { supabase: ctx.supabase, ownerId: ctx.user.id, agents: attachTodayUsage(all, usedToday), projectId: body.projectId };
       } catch (error) {
         return NextResponse.json(
           { error: error instanceof Error ? error.message : 'Erro ao listar agentes.' },
