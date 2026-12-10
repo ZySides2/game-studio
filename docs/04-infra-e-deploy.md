@@ -1,6 +1,6 @@
 # Infraestrutura (sem segredos)
 
-Atualizado em 10/12/2026 (Fases 1 e 2 do briefing v2 concluídas).
+Atualizado em 10/12/2026 (Fases 1, 2 e 3 do briefing v2 concluídas).
 
 ## GitHub
 - Repositório: `ZySides2/game-studio`, branch `main`.
@@ -16,7 +16,7 @@ Atualizado em 10/12/2026 (Fases 1 e 2 do briefing v2 concluídas).
   - `ALLOWED_EMAILS` — e-mails autorizados (minúsculas, separados por vírgula).
   - `STUDIO_RUNTIME_MODE=demo` (trocar para `live` só quando houver chaves e o turno live estiver pronto, Fase 4).
   - `KEYS_ENCRYPTION_SECRET` — segredo de 32 bytes em base64 para cifrar as chaves de API cadastradas. Gerado em 10/12/2026 e entregue à usuária para cadastrar na Vercel (Fase 2); sem ele, o cadastro e o teste de chaves ficam desativados com aviso na tela. Se for perdido ou trocado, as chaves cadastradas deixam de funcionar.
-- Chaves de provedores (Gemini/OpenAI/Anthropic): **ainda não cadastradas** — o cadastro acontece em `/apis`, depois que `KEYS_ENCRYPTION_SECRET` estiver na Vercel.
+- Chaves de provedores: cadastradas em `/apis` desde a Fase 2. Estado em 10/12/2026: **Groq (`openai/gpt-oss-120b`) validado** — teste retornou OK (primeiro agente funcionando de verdade); **Gemini (`gemini-3.7-flash`) cadastrado**, teste devolveu HTTP 503 “high demand” (sobrecarga temporária do Google, tentar de novo depois); **Claude (`claude-sonnet-5-5`) cadastrado**, mas a conta da Anthropic está sem créditos (HTTP 400 “credit balance is too low” — precisa comprar créditos em console.anthropic.com → Plans & Billing).
 
 ## Supabase
 - Projeto criado (plano gratuito). Executados sem erro: `supabase/schema_v2.sql`, `supabase/rpcs_v2.sql` e `supabase/studio_projects.sql` (este último confirmado funcionando em 10/12/2026, depois de somar os GRANTs para `authenticated` — sem eles, o login funcionava mas a lista de projetos devolvia “permission denied for table studio_projects”).
@@ -26,5 +26,8 @@ Atualizado em 10/12/2026 (Fases 1 e 2 do briefing v2 concluídas).
 - Chaves novas do Supabase: publishable (`sb_publishable_...`) e secret; as antigas anon/service_role não existem em projetos novos.
 - Lição registrada: neste projeto Supabase novo, tabelas criadas por SQL **não** recebem permissão automática para o papel `authenticated`. Toda tabela nova precisa de `GRANT` explícito.
 
-## Gemini (primeiro provedor sugerido)
-Tem camada gratuita com limites por projeto (não por chave). O usuário foi orientado a criar a chave no Google AI Studio, mas **ainda não confirmou**. Antes de usar: conferir os nomes atuais dos modelos e os limites no painel do AI Studio. Cadastro de chaves chega na Fase 2.
+## Provedores (estado em 10/12/2026)
+- **Groq** (grátis, sem cartão): `openai/gpt-oss-120b` validado com OK em 10/12/2026 — primeiro agente funcionando. O modelo `llama-3.3-70b-versatile` saiu do plano gratuito (virou Enterprise) e devolve 404; o preset sugere `openai/gpt-oss-120b`. Limite grátis: 1.000 req/dia por modelo.
+- **Gemini** (camada gratuita, limites por projeto, não por chave): `gemini-3.7-flash` cadastrado; o teste de 10/12/2026 devolveu HTTP 503 “high demand” (sobrecarga temporária). Antes de prometer qualquer coisa, conferir os nomes atuais dos modelos e os limites no painel do AI Studio.
+- **Claude** (pago, sem camada gratuita): `claude-sonnet-5-5` cadastrado, mas a conta está sem créditos (HTTP 400 “credit balance is too low”). Sem comprar créditos, o agente não responde.
+- **Outros presets grátis no site:** Mistral (plano Experiment, sem cartão, verificação por telefone), OpenRouter (modelos `:free`, 50 req/dia) e GitHub Models (grátis com conta GitHub, token com `Models: read`).

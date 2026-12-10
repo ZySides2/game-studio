@@ -1,6 +1,6 @@
 # Roadmap — próximos passos em ordem
 
-Atualizado em 10/12/2026 (Fases 1 e 2 do briefing v2 concluídas). O briefing v2 **substitui** este roadmap onde divergir; as fases abaixo são as do briefing, seção 10.
+Atualizado em 10/12/2026 (Fases 1, 2 e 3 do briefing v2 concluídas). O briefing v2 **substitui** este roadmap onde divergir; as fases abaixo são as do briefing, seção 10.
 
 Legenda: [feito], [a fazer]
 
@@ -25,11 +25,11 @@ Legenda: [feito], [a fazer]
 - `usage_events` grava tokens reais em todo teste (sucesso e falha); em 429, grava `cooldown_until` no agente.
 - Validação: cadastra uma chave do Gemini (camada gratuita), toca em Testar e vê “OK”. Typecheck e build passam localmente.
 
-## Fase 3 — Papo e Uso [a fazer]
-- `/papo` com IA real (escolha de quem responde ou “Todos”, máx. 3 por mensagem).
-- `usage_events` gravando tokens reais; `/uso` completo (%, ranking, orçamento diário, erros 429, mini-gráfico de 7 dias).
-- Rota `GET /api/usage?range=today|7d|30d|all`.
-- Validação: conversa com a IA, abre Uso e vê os % mudarem.
+## Fase 3 — Papo e Uso [feito]
+- `/papo` com IA real: escolha de quem responde (um agente ou “Todos”, máx. 3 por mensagem, pulando cooldown), contexto das últimas 20 mensagens, system prompt curto em pt-BR, bolhas com cor/avatar por IA, campo fixo, estado vazio com link para `/apis`.
+- Rotas `GET/POST /api/papo` (`maxDuration = 10`); `usage_events` grava tokens reais com `kind = 'papo'` (sucesso e falha); em 429, grava `cooldown_until` no agente.
+- `/uso` completo: rota `GET /api/usage?range=today|7d|30d|all` (conta em `src/lib/usage/stats.ts`, usada pela rota e pela página), chips de período, % por tokens (alternância para custo), ranking, orçamento diário com status, erros 429, mini-gráfico de 7 dias, “trabalhando agora” (último evento ok nos últimos 10 min).
+- Validação: conversa com a IA, abre Uso e vê os % mudarem. Typecheck e build passam localmente.
 
 ## Fase 4 — Equipe e Pedidos de verdade [a fazer]
 - Planejador (pedido → DAG de tarefas validado por schema; qualquer agente pode planejar).

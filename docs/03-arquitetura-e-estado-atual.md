@@ -1,6 +1,6 @@
 # Arquitetura e estado atual do código
 
-Atualizado em 10/12/2026 (Fases 1 e 2 do briefing v2 concluídas).
+Atualizado em 10/12/2026 (Fases 1, 2 e 3 do briefing v2 concluídas).
 
 Stack: Next.js 15 (App Router) + Tailwind + Supabase (Auth e Postgres) + Vercel. Next fixado em **15.1.11** (versões anteriores foram bloqueadas pela Vercel por vulnerabilidade, CVE-2025-66478).
 
@@ -12,7 +12,7 @@ Stack: Next.js 15 (App Router) + Tailwind + Supabase (Auth e Postgres) + Vercel.
 - `src/app/globals.css` — tokens de cor da identidade gamer (fundo `#07080f`, neon ciano/magenta/violeta) e fundo com gradiente radial + grade sutil. Respeita `prefers-reduced-motion`.
 - `tailwind.config.ts` — extensão com as cores `base/surface/elevated/line/ink/muted`, `neon`, `success/warn/danger`, `agent` (Claude âmbar, GPT verde-água, Gemini azul) e as famílias `display/sans/mono`.
 - `src/components/BottomNav.tsx` — barra inferior fixa (mobile first): Jogos · Uso · APIs · Papo. Área de toque de 56 px, `env(safe-area-inset-bottom)`.
-- `src/components/SoonPage.tsx` — página genérica “em breve” usada por `/uso`, `/apis` e `/papo` na Fase 1.
+- `src/components/SoonPage.tsx` — página genérica “em breve” da Fase 1 (hoje só usada onde ainda falta implementar; `/apis`, `/uso` e `/papo` já saíram dela).
 - `src/components/AgentDot.tsx` + `src/lib/agents/colors.ts` — bolinha colorida por IA e cor por provedor (hash do nome para agentes personalizados).
 - `src/app/login/page.tsx` — login por e-mail + senha (`signInWithPassword`), com o visual novo. Lógica intocada.
 - `src/app/page.tsx` — biblioteca de jogos (ou dashboard demo se não houver Supabase).
@@ -22,6 +22,11 @@ Stack: Next.js 15 (App Router) + Tailwind + Supabase (Auth e Postgres) + Vercel.
 - `src/components/GamePreviewSandbox.tsx` — preview no iframe isolado; o harness mede erros de console, canvas, frames e input simulado.
 - `src/app/api/projects` (GET lista, POST cria; POST aceita `example: false`) e `.../[id]` (GET, DELETE).
 - `src/app/api/agents` (GET lista com uso de hoje, POST cria) e `.../[id]` (PATCH edita, DELETE apaga) e `.../[id]/test` (POST testa com prompt mínimo, grava `usage_events` com `kind = 'teste'`, `maxDuration = 10`). Rotas de agentes nunca devolvem `api_key_enc`.
+- `src/app/api/papo` (GET lista as últimas 50 mensagens do Papo; POST envia: escolhe quem responde — um agente ou “Todos” em rodízio, máx. 3 por mensagem, pulando cooldown — com contexto das últimas 20 mensagens e system prompt curto em pt-BR; grava `chat_messages` e `usage_events` com `kind = 'papo'` e tokens reais; em 429 grava `cooldown_until`; `maxDuration = 10`).
+- `src/app/api/usage` (GET `?range=today|7d|30d|all`): totais, % e ranking por agente, orçamento diário, erros 429, mini-gráfico de 7 dias e “trabalhando agora” (último evento ok nos últimos 10 min). A conta vive em `src/lib/usage/stats.ts` (`getUsageStats`, usado pela rota e pela página).
+- `src/lib/chat/store.ts` — acesso a `chat_messages` para o Papo global (`project_id` null, `channel` 'papo'): `listPapoMessages` (últimas 50, da mais antiga para a mais recente) e `insertPapoMessage`.
+- `src/components/PapoChat.tsx` — bolhas com cor/avatar por IA (reaproveita `agentColor`), seletor de quem responde (Todos ou um agente), campo de texto fixo acima da barra inferior, estado vazio com link para `/apis` quando não há agentes.
+- `src/components/UsoDashboard.tsx` — chips de período, totais (tokens, chamadas, custo), % por IA com alternância tokens/custo, ranking de quem trabalhou mais, orçamento diário por agente com status (disponível, aviso 85%, em cooldown com horário, esgotado), nº de erros 429 e mini-gráfico diário de tokens dos últimos 7 dias.
 - `src/app/apis/page.tsx` — página servidora que carrega os agentes e o uso de hoje; `src/components/ApisManager.tsx` — lista, formulário com presets, botão Testar, pausar/retomar, apagar com dois toques e kill switch (pausar/retomar tudo).
 - `src/lib/crypto/keys.ts` — AES-256-GCM com o segredo `KEYS_ENCRYPTION_SECRET` (32 bytes em base64, só variável de ambiente do servidor). Formato `v1.` + base64(iv || tag || texto). Sem o segredo, lança `KeysSecretMissingError` com mensagem amigável; nada quebra o build.
 - `src/lib/agents/store.ts` — acesso a `ai_agents` e `usage_events` (selects com lista explícita de colunas, sem `api_key_enc`), `recordUsageEvent`, uso de hoje no fuso America/Sao_Paulo e `attachTodayUsage` (status: disponível, aviso 85%, esgotado, cooldown, pausado). `src/lib/agents/presets.ts` — presets que só pré-preenchem (Anthropic, Google Gemini, OpenAI, Groq, DeepSeek, OpenRouter, Mistral, xAI, Personalizado) com sugestões de modelo conferidas em 10/12/2026. `src/lib/agents/validate.ts` — validação dos formulários de agente.
@@ -33,7 +38,7 @@ Stack: Next.js 15 (App Router) + Tailwind + Supabase (Auth e Postgres) + Vercel.
 - `src/lib/harness/bundler.ts` — monta o jogo e roda no iframe isolado.
 - `supabase/schema_v2.sql`, `supabase/rpcs_v2.sql` — schema relacional completo com RPCs (já executados no Supabase do usuário, **ainda não usados pelo código**).
 - `supabase/studio_projects.sql` — tabela simples usada de fato hoje (um registro por projeto, estado inteiro em JSON). Inclui os GRANTs para `authenticated` (sem eles, o Supabase devolve “permission denied for table studio_projects”).
-- `src/app/uso` e `src/app/papo` — ainda páginas “em breve” (Fase 3).
+- `src/app/uso` e `src/app/papo` — páginas reais desde a Fase 3 (antes eram “em breve”): `/uso` usa `getUsageStats` e `UsoDashboard`; `/papo` usa `listPapoMessages` + `attachTodayUsage` e `PapoChat`. Pedidos e Equipe continuam “em breve” (Fase 4).
 - `supabase/migrations/002_v2.sql` — migração da v2: coluna `cover_data_url` em `studio_projects` + tabelas `ai_agents`, `usage_events`, `chat_messages`, com RLS e GRANTs. Idempotente. **Rodada pela usuária no Supabase em 10/12/2026; o site confirmou “Rodando perfeitamente”.**
 - `contracts/` — JSON Schema do checkpoint v2 e exemplo.
 
