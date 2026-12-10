@@ -257,6 +257,12 @@ export function buildSandboxedPreviewHtml(
 })();
 </script>`;
 
+  // O canvas do jogo tem tamanho fixo (800x500) — sem isso, num iframe
+  // estreito (celular) ou em tela cheia ele transbordaria ou ficaria
+  // pequeno. O estilo só limita a exibição (o buffer de desenho continua
+  // 800x500); o snapshot de pixels do harness lê o buffer, não o CSS.
+  const canvasScaleStyle = `<style>canvas{max-width:100%;max-height:100vh;height:auto}</style>`;
+
   // Remove a tag <script type="module" src="./src/main.js"></script> original para não tentar fetch relativo no srcdoc
   const cleanedHtml = baseHtml.replace(
     /<script\s+type=["']module["']\s+src=["']\.\/src\/main\.js["']\s*><\/script>/gi,
@@ -265,8 +271,10 @@ export function buildSandboxedPreviewHtml(
 
   if (cleanedHtml.includes('</head>')) {
     return cleanedHtml.replace('</head>', `${harnessBootstrap}
+${canvasScaleStyle}
 </head>`);
   }
   return `${harnessBootstrap}
+${canvasScaleStyle}
 ${cleanedHtml}`;
 }
