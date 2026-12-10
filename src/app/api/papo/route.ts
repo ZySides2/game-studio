@@ -121,7 +121,12 @@ export async function POST(req: NextRequest) {
     }
     responders = [chosen];
   } else {
-    responders = responders.filter((a) => !isInCooldown(a)).slice(0, MAX_REPLIES);
+    // Rodízio: quem menos trabalhou hoje responde primeiro, para todas as
+    // IAs disponíveis participarem — e não sempre as 3 primeiras da lista.
+    responders = responders
+      .filter((a) => !isInCooldown(a))
+      .sort((a, b) => a.usedTodayTokens - b.usedTodayTokens)
+      .slice(0, MAX_REPLIES);
   }
 
   if (responders.length === 0) {
@@ -269,7 +274,24 @@ export async function POST(req: NextRequest) {
         const until = new Date(Date.now() + seconds * 1000).toISOString();
         await updateAgent(ctx.supabase, agent.id, { cooldownUntil: until });
       }
-      errors.push({ agentId: agent.id, name: agent.displayName, error: translateErrorCode(code) });
+      // Erro persistente: pausa para o agente quebrado não ocupar sempre uma
+      // das 3 vagas do Papo (ele falha com 0 tokens e seria escolhido de novo).
+      const persistent =
+        code === 'no_credits' || code === 'auth' || code === 'model_not_found';
+      if (persistent) {
+        try {
+          await updateAgent(ctx.supabase, agent.id, { isEnabled: false });
+        } catch {
+          /* a pausa é um detalhe; o papo continua */
+        }
+      }
+      errors.push({
+        agentId: agent.id,
+        name: agent.displayName,
+        error:
+          translateErrorCode(code) +
+          (persistent ? ' O agente foi pausado automaticamente — reative na aba APIs depois de resolver.' : ''),
+      });
     }
   }
 
