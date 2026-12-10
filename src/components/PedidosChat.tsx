@@ -78,7 +78,20 @@ export function PedidosChat({ projectId, refreshKey, onPlanDone, onWorkingChange
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setSendError((data as { error?: string }).error ?? 'Não consegui planejar este pedido.');
+        setSendError(
+          (data as { error?: string }).error ??
+            'O planejador demorou demais e não respondeu. Tente de novo.'
+        );
+        // Recarrega para mostrar o motivo que o servidor gravou no chat e
+        // tirar a mensagem otimista (sem isso ela duplica a cada tentativa).
+        try {
+          const reload = await fetch(`/api/pedidos?projectId=${encodeURIComponent(projectId)}`);
+          const reloaded = await reload.json().catch(() => ({}));
+          if (reload.ok) setMessages((reloaded.messages ?? []) as ProjectMessageRow[]);
+          else setMessages((m) => m.filter((x) => x.id !== optimistic.id));
+        } catch {
+          setMessages((m) => m.filter((x) => x.id !== optimistic.id));
+        }
         return;
       }
       // Recarrega para trazer o resumo do planejador no chat.

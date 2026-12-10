@@ -300,7 +300,18 @@ export async function runPlannerFlow(
     const startedAt = Date.now();
     const failures: { name: string; message: string }[] = [];
     const pausedNotes: string[] = [];
-    for (const chosen of candidates.slice(0, 3)) {
+    const attempts = candidates.slice(0, 3);
+    for (let attemptIdx = 0; attemptIdx < attempts.length; attemptIdx++) {
+      const chosen = attempts[attemptIdx] as AgentWithUsage;
+      // Orçamento da função: ~9s úteis. Tentativas intermediárias têm teto
+      // curto (4s) para um provedor lento não comer tudo e o próximo (em
+      // geral o Groq, rápido) ainda caber; a última usa o resto (até 8s).
+      const remainingMs = 9000 - (Date.now() - startedAt);
+      if (attemptIdx > 0 && remainingMs < 2000) break;
+      const isLast = attemptIdx === attempts.length - 1;
+      const timeoutMs = isLast
+        ? Math.max(1500, Math.min(8000, remainingMs))
+        : Math.max(1500, Math.min(4000, remainingMs));
       let row: AgentRow | null;
       try {
         row = await getAgentWithKey(supabase, chosen.id);
@@ -338,6 +349,7 @@ export async function runPlannerFlow(
           maxOutputTokens: 4096,
           lowThinking: true,
           jsonSchema: PLAN_JSON_SCHEMA,
+          timeoutMs,
         });
       } catch (error) {
         const code = errorCodeOf(error);
@@ -376,8 +388,7 @@ export async function runPlannerFlow(
             /* a pausa é um detalhe; o failover continua */
           }
         }
-        // O limite da função é 10s: só tenta o próximo se ainda há folga.
-        if (Date.now() - startedAt > 5000) break;
+        // O teto de tempo da próxima tentativa é decidido no topo do loop.
         continue;
       }
       await recordUsageEvent(supabase, {
@@ -404,13 +415,11 @@ export async function runPlannerFlow(
         parsed = extractJson(result.text);
       } catch {
         failures.push({ name: row.displayName, message: 'O planejador não respondeu em JSON válido.' });
-        if (Date.now() - startedAt > 5000) break;
         continue;
       }
       const validated = validatePlan(parsed);
       if ('error' in validated) {
         failures.push({ name: row.displayName, message: `Plano inválido: ${validated.error}` });
-        if (Date.now() - startedAt > 5000) break;
         continue;
       }
       const tasks = toProjectTasks(validated.tasks, state);

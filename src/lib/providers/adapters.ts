@@ -45,6 +45,13 @@ export interface InvokeInput {
    * vazia ou o provedor recusa com 400 — foi a causa do erro genérico.
    */
   lowThinking?: boolean;
+  /**
+   * Limite de tempo da chamada (ms). Sem ele, um provedor lento prende a
+   * função até a Vercel matá-la aos 10s — e o cliente recebe um 504 sem
+   * JSON, ou seja, um erro sem detalhe. Com o limite, a falha é limpa
+   * (`timeout`) e o failover pode tentar o próximo agente.
+   */
+  timeoutMs?: number;
 }
 
 export interface InvokeResult {
@@ -52,6 +59,9 @@ export interface InvokeResult {
   usage: { inputTokens: number; outputTokens: number };
   raw?: unknown;
 }
+
+/** O provedor demorou demais para responder (limite de `timeoutMs`). */
+export class TimeoutError extends Error {}
 
 /** Limite atingido (HTTP 429). `retryAfterSeconds` vem do provedor ou vale 60. */
 export class RateLimitError extends Error {
@@ -118,6 +128,7 @@ function mentionsModel(text: string): boolean {
 
 /** Converte um erro lançado por `invoke` num código curto para gravar em `usage_events`. */
 export function errorCodeOf(err: unknown): string {
+  if (err instanceof TimeoutError) return 'timeout';
   if (err instanceof RateLimitError) return 'rate_limit';
   if (err instanceof AuthError) return 'auth';
   if (err instanceof ModelNotFoundError) return 'model_not_found';
@@ -145,7 +156,7 @@ export function translateErrorCode(code: string): string {
     case 'disabled':
       return 'Este agente está pausado. Retome para testar.';
     case 'timeout':
-      return 'A resposta demorou demais (limite de 10 segundos). Tente de novo.';
+      return 'A resposta demorou demais. Tente de novo.';
     case 'provider_400':
       return 'O provedor recusou a chamada (HTTP 400). Verifique o nome do modelo e se a chave é desse provedor.';
     case 'provider_401':
@@ -411,8 +422,27 @@ async function callOpenAiCompatible(
  * Lança RateLimitError, AuthError, ModelNotFoundError ou ProviderError.
  */
 export async function invoke(agent: AgentConfig, input: InvokeInput): Promise<InvokeResult> {
-  if (agent.providerKind === 'anthropic') return callAnthropic(agent, input);
-  if (agent.providerKind === 'google') return callGoogle(agent, input);
-  if (agent.providerKind === 'openai_compatible') return callOpenAiCompatible(agent, input);
-  throw new ProviderError(`Provedor não suportado: ${agent.providerKind}`);
+  const timeoutMs = input.timeoutMs ?? 8000;
+  const run =
+    agent.providerKind === 'anthropic'
+      ? callAnthropic(agent, input)
+      : agent.providerKind === 'google'
+        ? callGoogle(agent, input)
+        : agent.providerKind === 'openai_compatible'
+          ? callOpenAiCompatible(agent, input)
+          : Promise.reject(
+              new ProviderError(`Provedor não suportado: ${agent.providerKind}`)
+            );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new TimeoutError(`Provedor demorou mais de ${timeoutMs}ms.`)),
+      timeoutMs
+    );
+  });
+  try {
+    return await Promise.race([run, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }

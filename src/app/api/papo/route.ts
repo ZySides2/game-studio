@@ -174,8 +174,12 @@ export async function POST(req: NextRequest) {
 
   const replies: { agentId: string; name: string; text: string }[] = [];
   const errors: { agentId: string; name: string; error: string }[] = [];
+  const startedAt = Date.now();
 
   for (const agent of responders) {
+    // A função morre aos 10s: não começa outra resposta sem folga — as que
+    // já foram gravadas voltam na resposta.
+    if (Date.now() - startedAt > 7000) break;
     let row: AgentRow | null;
     try {
       row = await getAgentWithKey(ctx.supabase, agent.id);
