@@ -26,6 +26,11 @@ Atualizado em 10/12/2026 (Fases 1, 2, 3 e 4 do briefing v2 concluídas).
 - Chaves novas do Supabase: publishable (`sb_publishable_...`) e secret; as antigas anon/service_role não existem em projetos novos.
 - Lição registrada: neste projeto Supabase novo, tabelas criadas por SQL **não** recebem permissão automática para o papel `authenticated`. Toda tabela nova precisa de `GRANT` explícito.
 
+## Continuação automática (10/12/2026)
+- O laço turno → harness → próximo turno é **client-side** (`StudioDashboard.tsx`): não há infra nova, cron, fila ou webhook. A página precisa ficar aberta — o teste do jogo roda no navegador dela.
+- Única superfície nova: `POST /api/equipe` (mensagem de sistema na Equipe, só para a pausa dos 8 turnos) + o flag `auto: true` no corpo do turno (edge e Vercel) até `runLiveTurn`.
+- O deploy segue o push normal na Vercel + redeploy da função `turno` quando algo em `supabase/functions/_shared/` muda (a função importa `_shared/turn.ts` e `_shared/chat-project.ts`).
+
 ## Provedores (estado em 10/12/2026)
 - **Groq** (grátis, sem cartão): `openai/gpt-oss-120b` validado com OK em 10/12/2026 — primeiro agente funcionando. Grátis hoje: só `gpt-oss-120b`, `gpt-oss-20b` e `qwen/qwen3.8-27b` (Llama 3.3/4, Qwen3-32B e Kimi K2 saíram do grátis em ago/2026). Limite: 30 req/min, 1.000 req/dia e 200 mil tokens/dia por modelo.
 - **Gemini** (camada gratuita, sem cartão e sem expiração; cotas por modelo no AI Studio): `gemini-3.7-flash` cadastrado; o teste de 10/12/2026 devolveu HTTP 503 “high demand” (sobrecarga temporária — tentar de novo). Modelos 2.5 aposentaram em 01/12/2026; o Flash atual é o da linha Gemini 3 (ver o nome exato no AI Studio).

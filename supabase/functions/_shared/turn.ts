@@ -552,6 +552,8 @@ export interface RunLiveTurnInput {
   ownerId: string;
   state: StudioProjectState;
   agents: AgentWithUsage[];
+  /** Turno disparado pela continuação automática (só muda a mensagem da Equipe). */
+  auto?: boolean;
 }
 
 /**
@@ -560,7 +562,7 @@ export interface RunLiveTurnInput {
  * Não lança: falhas do provedor viram passagem de bastão e mensagem.
  */
 export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResult> {
-  const { supabase, ownerId, state, agents } = input;
+  const { supabase, ownerId, state, agents, auto = false } = input;
   const now = new Date();
   const nowIso = now.toISOString();
 
@@ -1031,7 +1033,7 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
       {
         agentId: row.id,
         authorName: row.displayName,
-        content: `${row.displayName} assumiu a tarefa ${taskNumber} “${nextTask.title}” (menor uso do dia: ${chosen.usedTodayPct}%) e enviou o código — aguardando o teste do navegador.`,
+        content: `${row.displayName} assumiu a tarefa ${taskNumber} “${nextTask.title}” (menor uso do dia: ${chosen.usedTodayPct}%)${auto ? ' — continuação automática' : ''} e enviou o código — aguardando o teste do navegador.`,
         tag: 'assumiu',
       },
     ],

@@ -78,6 +78,7 @@ Deno.serve(async (req) => {
       ownerId: ctx.user.id,
       state,
       agents,
+      auto: body.auto === true,
     });
     return { ok: true as const, ...result };
   });

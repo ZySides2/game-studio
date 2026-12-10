@@ -29,6 +29,7 @@ const TAG_LABELS: Record<EquipeTag, string> = {
   planejamento: 'planejamento',
   estrategia: 'mudou a estratégia',
   revisao: 'revisão',
+  sistema: 'sistema',
 };
 
 const TAG_STYLES: Record<EquipeTag, string> = {
@@ -40,6 +41,7 @@ const TAG_STYLES: Record<EquipeTag, string> = {
   planejamento: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30',
   estrategia: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
   revisao: 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/30',
+  sistema: 'bg-elevated text-muted border-line',
 };
 
 const TAG_ICONS: Record<EquipeTag, ReactNode> = {
@@ -51,6 +53,7 @@ const TAG_ICONS: Record<EquipeTag, ReactNode> = {
   planejamento: <ClipboardList className="h-3 w-3" />,
   estrategia: <RefreshCcw className="h-3 w-3" />,
   revisao: <MessageSquareText className="h-3 w-3" />,
+  sistema: <Cpu className="h-3 w-3" />,
 };
 
 export function EquipeChat({ projectId, refreshKey }: Props) {

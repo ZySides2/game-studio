@@ -18,7 +18,8 @@ export type EquipeTag =
   | 'concluida'
   | 'planejamento'
   | 'estrategia'
-  | 'revisao';
+  | 'revisao'
+  | 'sistema';
 
 export interface ProjectMessageRow {
   id: string;

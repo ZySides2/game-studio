@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { StudioProjectState } from '@/lib/types';
 import { createInitialDemoState } from '@/lib/demo-seed';
@@ -77,33 +77,170 @@ export function StudioDashboard({
       })()
     : null;
 
-  async function reloadFromServer() {
-    if (!projectId) return;
+  async function reloadFromServer(): Promise<StudioProjectState | null> {
+    if (!projectId) return null;
     const res = await fetch(`/api/projects/${projectId}`);
     if (res.ok) {
       const data = await res.json();
-      if (data.state) setState(data.state);
+      if (data.state) {
+        setState(data.state);
+        return data.state as StudioProjectState;
+      }
+    }
+    return null;
+  }
+
+  // --- Continuação automática (só em projeto salvo + modo live) ---
+  // O laço é client-side: turno → harness aprova → próximo turno sozinho,
+  // até 8 turnos por sessão (o contador zera ao recarregar a página). Não
+  // há início automático ao carregar a página: o laço só começa após uma
+  // aprovação do harness (handleHarnessDone). A preferência vive em
+  // localStorage por jogo (`auto-continue:<projectId>`); sem escolha
+  // registrada, o padrão é LIGADO quando o jogo já tem ao menos uma tarefa
+  // concluída (o primeiro turno já teve sucesso).
+  const AUTO_CONTINUE_MAX = 8;
+  const AUTO_CONTINUE_DELAY_MS = 1500;
+  const AUTO_PAUSE_MESSAGE =
+    'Pausa automática após 8 turnos — toque em Executar Próximo Turno para continuar.';
+  const autoTurnCountRef = useRef(0);
+  const autoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoPausePostedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const loadingRef = useRef(false);
+  loadingRef.current = loading;
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const validatingTaskRef = useRef(validatingTask ?? null);
+  validatingTaskRef.current = validatingTask ?? null;
+
+  const [autoContinueOverride, setAutoContinueOverride] = useState<boolean | null>(() => {
+    if (!projectId) return null;
+    try {
+      const v = window.localStorage.getItem(`auto-continue:${projectId}`);
+      return v === 'on' ? true : v === 'off' ? false : null;
+    } catch {
+      return null;
+    }
+  });
+  const autoContinueAvailable = !!projectId && runtimeMode === 'live';
+  const hasCompletedTask = state.tasks.some((t) => t.status === 'completed');
+  // A escolha dela (interruptor) sempre vence o padrão.
+  const autoContinueOn = autoContinueOverride ?? hasCompletedTask;
+
+  function readStoredAutoContinue(): boolean | null {
+    if (!projectId) return null;
+    try {
+      const v = window.localStorage.getItem(`auto-continue:${projectId}`);
+      return v === 'on' ? true : v === 'off' ? false : null;
+    } catch {
+      return null;
     }
   }
 
-  async function triggerTurn(action: 'run_next_turn' | 'simulate_429' | 'simulate_85_handoff') {
+  /** Preferência efetiva para um estado dado — lê o storage, sem stale closure. */
+  function isAutoContinueOn(s: StudioProjectState): boolean {
+    const stored = readStoredAutoContinue();
+    if (stored !== null) return stored;
+    return s.tasks.some((t) => t.status === 'completed');
+  }
+
+  function stopAutoLoop() {
+    if (autoTimerRef.current) {
+      clearTimeout(autoTimerRef.current);
+      autoTimerRef.current = null;
+    }
+    setWorkingNote(null);
+  }
+
+  /** A mensagem de pausa dos 8 turnos vai para a Equipe uma única vez por sessão. */
+  async function postAutoPauseOnce() {
+    if (!projectId || autoPausePostedRef.current) return;
+    autoPausePostedRef.current = true;
+    try {
+      await fetch('/api/equipe', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ projectId, content: AUTO_PAUSE_MESSAGE }),
+      });
+      setChatRefresh((k) => k + 1);
+    } catch {
+      /* o banner já explica a pausa; a mensagem na Equipe é um extra */
+    }
+  }
+
+  /** Agenda o próximo turno automático, re-checando tudo na hora do disparo. */
+  function scheduleAutoTurn() {
+    if (autoTimerRef.current) clearTimeout(autoTimerRef.current);
+    autoTimerRef.current = setTimeout(() => {
+      autoTimerRef.current = null;
+      if (!mountedRef.current) return;
+      if (!projectId || runtimeMode !== 'live') return;
+      if (!isAutoContinueOn(stateRef.current)) return;
+      if (loadingRef.current) return;
+      if (stateRef.current.tasks.some((t) => t.status === 'validating')) return;
+      void triggerTurn('run_next_turn', { auto: true });
+    }, AUTO_CONTINUE_DELAY_MS);
+  }
+
+  function handleAutoContinueToggle() {
+    if (!projectId) return;
+    const next = !autoContinueOn;
+    setAutoContinueOverride(next);
+    try {
+      window.localStorage.setItem(`auto-continue:${projectId}`, next ? 'on' : 'off');
+    } catch {
+      /* a preferência é um extra; o laço segue o estado em memória */
+    }
+    if (!next) stopAutoLoop();
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (autoTimerRef.current) clearTimeout(autoTimerRef.current);
+    };
+  }, []);
+
+  async function triggerTurn(
+    action: 'run_next_turn' | 'simulate_429' | 'simulate_85_handoff',
+    opts?: { auto?: boolean }
+  ) {
+    const isAuto = opts?.auto === true;
+    // O teto de 8 conta turnos automáticos DISPARADOS (manual não conta).
+    const turnNumber = isAuto ? autoTurnCountRef.current + 1 : 0;
+    if (isAuto) {
+      autoTurnCountRef.current = turnNumber;
+      setWorkingNote(`Continuando automaticamente… turno ${turnNumber} de ${AUTO_CONTINUE_MAX}`);
+    } else {
+      setWorkingNote('Executando turno…');
+    }
     setLoading(true);
-    setWorkingNote('Executando turno…');
     try {
       // Só o turno live vai para a Edge Function (é o único que chama
       // modelo): demo e simulações continuam na rota da Vercel.
       const useEdge =
         isEdgeBackend() && runtimeMode === 'live' && action === 'run_next_turn' && !!projectId;
+      const body = projectId
+        ? { projectId, action, ...(isAuto ? { auto: true } : {}) }
+        : { state, action };
       const res = useEdge
-        ? await postAi('/api/turn', 'turno', { projectId, action })
+        ? await postAi('/api/turn', 'turno', body)
         : await fetch('/api/turn', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(projectId ? { projectId, action } : { state, action }),
+            body: JSON.stringify(body),
           });
       const data = await res.json();
       if (!res.ok) {
-        setBanner(`Erro: ${data.error ?? 'Falha na operação'}`);
+        if (isAuto) {
+          stopAutoLoop();
+          setBanner(
+            `A continuação automática parou: ${data.error ?? 'Falha na operação'}. Toque em Executar Próximo Turno para tentar de novo.`
+          );
+        } else {
+          setBanner(`Erro: ${data.error ?? 'Falha na operação'}`);
+        }
         if (res.status === 409) await reloadFromServer();
         return;
       }
@@ -115,21 +252,62 @@ export function StudioDashboard({
       }
       if (projectId) setChatRefresh((k) => k + 1);
       // Turno live aprovado pelo agente: o harness testa no Preview.
-      if (
+      const hasValidating =
         data.state &&
-        (data.state.tasks as { status?: string }[]).some((t) => t.status === 'validating')
-      ) {
+        (data.state.tasks as { status?: string }[]).some((t) => t.status === 'validating');
+      if (hasValidating) {
         setActiveTab('preview');
+        if (isAuto) {
+          setWorkingNote(
+            `Continuando automaticamente… aguardando o teste (turno ${turnNumber} de ${AUTO_CONTINUE_MAX})`
+          );
+        }
+        return;
+      }
+      // Turno automático sem tarefa validando: fim das tarefas, nenhuma
+      // elegível ou tarefa bloqueada — o laço para e o banner (data.message)
+      // já explica o motivo.
+      if (isAuto) {
+        stopAutoLoop();
       }
     } finally {
       setLoading(false);
-      setWorkingNote(null);
+      if (!isAuto) setWorkingNote(null);
     }
   }
 
   async function handleHarnessDone() {
-    await reloadFromServer();
+    // A tarefa que estava `validating` ANTES do reload: é ela que o
+    // harness acabou de decidir.
+    const validatedTaskId = validatingTaskRef.current?.id ?? null;
+    const newState = await reloadFromServer();
     setChatRefresh((k) => k + 1);
+    if (!projectId || runtimeMode !== 'live' || !newState || !validatedTaskId) return;
+    const task = newState.tasks.find((t) => t.id === validatedTaskId);
+    if (!task || task.status !== 'completed') {
+      // Teste reprovou (a tarefa voltou para assigned/pending) ou travou
+      // (blocked_user após 3 tentativas): o laço para; os detalhes da falha
+      // já estão na Equipe, gravados pelo servidor.
+      stopAutoLoop();
+      setBanner(
+        task?.status === 'blocked_user'
+          ? 'A tarefa travou após 3 tentativas — continuação automática pausada.'
+          : 'O teste reprovou o jogo — continuação automática pausada. Veja a Equipe.'
+      );
+      return;
+    }
+    // Tarefa aprovada: o laço continua se o controle estiver ligado.
+    if (!isAutoContinueOn(newState)) {
+      stopAutoLoop();
+      return;
+    }
+    if (autoTurnCountRef.current >= AUTO_CONTINUE_MAX) {
+      stopAutoLoop();
+      await postAutoPauseOnce();
+      setBanner(AUTO_PAUSE_MESSAGE);
+      return;
+    }
+    scheduleAutoTurn();
   }
 
   // Um plano foi criado: recarrega tarefas e agentes da página para a
@@ -274,6 +452,24 @@ export function StudioDashboard({
               <Play className="h-4 w-4" />
               Executar Próximo Turno
             </button>
+
+            {autoContinueAvailable && (
+              <label
+                className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2.5 text-xs font-semibold text-ink hover:bg-elevated"
+                title="Quando ligado, após cada teste aprovado o próximo turno começa sozinho (máx. 8 por sessão)."
+              >
+                <input
+                  type="checkbox"
+                  checked={autoContinueOn}
+                  onChange={handleAutoContinueToggle}
+                  className="h-4 w-4 accent-cyan-400"
+                />
+                Continuar sozinho
+                <span className="font-normal text-muted">
+                  Mantenha esta página aberta: o teste do jogo roda no seu navegador.
+                </span>
+              </label>
+            )}
 
             {runtimeMode === 'demo' && (
               <>

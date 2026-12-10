@@ -32,7 +32,12 @@ interface LiveContext {
   agents: AgentWithUsage[];
 }
 
-async function handleTurn(state: StudioProjectState, action: TurnAction, live: LiveContext | null) {
+async function handleTurn(
+  state: StudioProjectState,
+  action: TurnAction,
+  live: LiveContext | null,
+  auto = false
+) {
   try {
 
     const now = new Date();
@@ -84,6 +89,7 @@ async function handleTurn(state: StudioProjectState, action: TurnAction, live: L
         ownerId: live.ownerId,
         state,
         agents: live.agents,
+        auto,
       });
       return NextResponse.json({
         state: result.state,
@@ -597,7 +603,7 @@ export async function POST(req: NextRequest) {
   const denied = await guardApi();
   if (denied) return denied;
 
-  let body: { projectId?: string; state?: StudioProjectState; action?: string };
+  let body: { projectId?: string; state?: StudioProjectState; action?: string; auto?: boolean };
   try {
     body = await req.json();
   } catch {
@@ -638,7 +644,8 @@ export async function POST(req: NextRequest) {
         );
       }
     }
-    const res = await runOnProject(body.projectId, (state) => handleTurn(state, action, live));
+    const auto = body.auto === true;
+    const res = await runOnProject(body.projectId, (state) => handleTurn(state, action, live, auto));
     if (!res.ok) return res;
     // Mensagens da Equipe / Pedidos só depois do estado salvo.
     try {
