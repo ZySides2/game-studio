@@ -37,9 +37,14 @@ Legenda: [feito], [a fazer]
 - `POST /api/harness` (`src/lib/live/harness.ts`): o servidor decide aprovar/reprovar; falha do jogo soma `attempt_count` (2ª exige outra estratégia, 3ª pausa e chama a usuária), falha do harness soma `harnessFailureCount` (limite 2, sem punir o agente).
 - Capa por screenshot do preview (`cover_data_url`, JPEG 320×180, < 60 KB) enviada junto do relatório do harness.
 - Chats Pedidos e Equipe de verdade (`PedidosChat`, `EquipeChat`); orçamento diário vindo de `usage_events`; passagem de bastão real. **Nenhuma migração nova**: `chat_messages` e `usage_events` já cobriam os canais/kinds da Fase 4.
-- **Pendente para ligar o live:** trocar `STUDIO_RUNTIME_MODE` para `live` no projeto `game-studio-zuub` na Vercel e republicar (passo da usuária; ver docs/04).
+- **Pendente para ligar o live:** trocar `STUDIO_RUNTIME_MODE` para `live` no projeto `game-studio-zuub` na Vercel e republicar (passo da usuária; ver docs/04). **Feito pela usuária em 10/12/2026** (banner do jogo confirma o modo live).
 - **Pendente (opcional, fora do núcleo):** rodada de revisão/debate (seção 7 do briefing: outro agente lista 3 riscos, máx. 2 rodadas). Não implementada na Fase 4 para não arriscar o núcleo; o checkpoint já traz `risks` (máx. 3) e a Equipe já mostra os riscos de cada turno.
 - Validação: pede “faça um Pong simples”; acompanha no chat Equipe a divisão do trabalho; vê o preview funcionando e a capa aparecer. Typecheck e build passam localmente.
+
+## Correções pós-Fase 4 (10/12/2026)
+- **Build sem Google Fonts:** o redeploy na Vercel falhou em `next/font/google` (o loader não baixou o CSS do Google Fonts). Fontes Orbitron/Inter/JetBrains Mono agora em `public/fonts` com `next/font/local` — visual idêntico, build determinístico.
+- **Pedido inicial dispara o planejador:** criar um jogo com pedido não fazia nada (o texto só virava a descrição). Agora a criação dispara `POST /api/pedidos` sozinha.
+- **Failover do planejador + pausa automática:** o planejador escolhia um só agente e desistia no primeiro erro — com todos em 0% do dia, o Claude (saldo zero) era sempre o primeiro e todo pedido morria com “Sem créditos”. Agora tenta até 3 agentes em ordem (guarda de tempo p/ o limite de 10s) e só falha se todos caírem, listando cada tentativa. Erro persistente (sem créditos, chave inválida, modelo inexistente) pausa o agente automaticamente (reativável na aba APIs); o turno ganha a mesma pausa automática (o bastão para o sucessor já existia).
 
 ## Itens do roadmap antigo (mapeados para as fases)
 - Planejador → Fase 4.
