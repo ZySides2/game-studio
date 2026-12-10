@@ -94,9 +94,11 @@ export async function POST(_req: NextRequest, { params }: RouteParams) {
     const result = await invoke(config, {
       system: 'Você é um assistente. Responda apenas com a palavra OK.',
       messages: [{ role: 'user', content: 'Responda apenas OK.' }],
-      // 128 para não esbarrar no orçamento mínimo de saída dos modelos
-      // com raciocínio (que rejeitam limites muito pequenos com HTTP 400).
-      maxOutputTokens: 128,
+      // 1024 com pensamento mínimo: os modelos atuais pensam antes de
+      // responder e o pensamento conta no limite de saída. Com 16 (e
+      // depois 128) o limite acabava no pensamento e vinha erro genérico.
+      maxOutputTokens: 1024,
+      lowThinking: true,
     });
     const latencyMs = Date.now() - startedAt;
     const costUsd = computeCostUsd(

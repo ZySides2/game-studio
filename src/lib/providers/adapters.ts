@@ -38,6 +38,13 @@ export interface InvokeInput {
   maxOutputTokens?: number;
   /** Quando presente, o provedor é instruído a responder só com JSON. */
   jsonSchema?: unknown;
+  /**
+   * Só para o botão Testar: pedido trivial ("responda OK") não precisa de
+   * raciocínio. Sem isso, os modelos que pensam por padrão (Gemini 3.x e
+   * Claude Sonnet 5.5) gastam o limite de saída pensando e a resposta vem
+   * vazia ou o provedor recusa com 400 — foi a causa do erro genérico.
+   */
+  lowThinking?: boolean;
 }
 
 export interface InvokeResult {
@@ -171,6 +178,11 @@ async function callAnthropic(agent: AgentConfig, input: InvokeInput): Promise<In
       body: JSON.stringify({
         model: agent.modelName,
         max_tokens: input.maxOutputTokens ?? 4096,
+        // Sonnet 5.5 pensa por padrão e o pensamento conta no max_tokens;
+        // no teste, desliga o pensamento inicial (só ele aceita between_tools).
+        ...(input.lowThinking && agent.modelName.includes('sonnet-5-5')
+          ? { thinking: { type: 'between_tools' } }
+          : {}),
         ...(system ? { system } : {}),
         messages: input.messages.map((m) => ({ role: m.role, content: m.content })),
       }),
@@ -231,6 +243,12 @@ async function callGoogle(agent: AgentConfig, input: InvokeInput): Promise<Invok
   }));
   const generationConfig: Record<string, unknown> = {};
   if (input.maxOutputTokens) generationConfig.maxOutputTokens = input.maxOutputTokens;
+  // Gemini 3/4 pensa por padrão e o pensamento conta no maxOutputTokens;
+  // no teste, usa o nível mínimo. Modelos 2.5 usam outro campo e não
+  // aceitam thinkingLevel, por isso o filtro por geração.
+  if (input.lowThinking && /^gemini-[34]/.test(agent.modelName)) {
+    generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
+  }
   if (input.jsonSchema) {
     generationConfig.responseMimeType = 'application/json';
     if (typeof input.jsonSchema === 'object' && input.jsonSchema !== null) {
