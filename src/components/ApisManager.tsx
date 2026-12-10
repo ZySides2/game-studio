@@ -21,6 +21,7 @@ import { API_PRESETS, providerLabel } from '@/lib/agents/presets';
 import { agentColor, agentInitial } from '@/lib/agents/colors';
 import type { AgentWithUsage } from '@/lib/agents/store';
 import type { ProviderKind } from '@/lib/providers/adapters';
+import { postAi } from '@/lib/ai-backend';
 
 interface FormState {
   presetKey: string;
@@ -237,7 +238,7 @@ export function ApisManager({
       return next;
     });
     try {
-      const res = await fetch(`/api/agents/${id}/test`, { method: 'POST' });
+      const res = await postAi(`/api/agents/${id}/test`, 'testar-chave', { agentId: id });
       const data = await res.json();
       setTestResults((r) => ({
         ...r,

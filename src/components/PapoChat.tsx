@@ -6,6 +6,7 @@ import { KeyRound, Loader2, SendHorizonal, Users } from 'lucide-react';
 import { agentColor, agentInitial } from '@/lib/agents/colors';
 import type { AgentWithUsage } from '@/lib/agents/store';
 import type { ChatMessageRow } from '@/lib/chat/store';
+import { postAi } from '@/lib/ai-backend';
 
 function colorFor(providerKind: string, displayName: string): string {
   return providerKind === 'openai_compatible'
@@ -59,11 +60,7 @@ export function PapoChat({
     setFailedNote(null);
     setSending(true);
     try {
-      const res = await fetch('/api/papo', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ content, agentId: selected }),
-      });
+      const res = await postAi('/api/papo', 'papo', { content, agentId: selected });
       const data = await res.json();
       if (!res.ok) {
         setError(data.error ?? 'Não consegui enviar a mensagem.');

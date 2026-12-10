@@ -7,6 +7,7 @@ import { createInitialDemoState } from '@/lib/demo-seed';
 import { GamePreviewSandbox } from '@/components/GamePreviewSandbox';
 import { PedidosChat } from '@/components/PedidosChat';
 import { EquipeChat } from '@/components/EquipeChat';
+import { postAi, isEdgeBackend } from '@/lib/ai-backend';
 import {
   Play,
   AlertOctagon,
@@ -89,11 +90,17 @@ export function StudioDashboard({
     setLoading(true);
     setWorkingNote('Executando turno…');
     try {
-      const res = await fetch('/api/turn', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(projectId ? { projectId, action } : { state, action }),
-      });
+      // Só o turno live vai para a Edge Function (é o único que chama
+      // modelo): demo e simulações continuam na rota da Vercel.
+      const useEdge =
+        isEdgeBackend() && runtimeMode === 'live' && action === 'run_next_turn' && !!projectId;
+      const res = useEdge
+        ? await postAi('/api/turn', 'turno', { projectId, action })
+        : await fetch('/api/turn', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(projectId ? { projectId, action } : { state, action }),
+          });
       const data = await res.json();
       if (!res.ok) {
         setBanner(`Erro: ${data.error ?? 'Falha na operação'}`);

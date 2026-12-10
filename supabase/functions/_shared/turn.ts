@@ -1,0 +1,968 @@
+/**
+ * Turno live da Fase 4 (briefing, seção 8.2).
+ *
+ * Usa SEMPRE os agentes de `ai_agents` (nunca chaves de variáveis de
+ * ambiente, nunca os agentes do estado do projeto). Escolhe a tarefa
+ * elegível e o agente (menor % do orçamento do dia, desempate por quem
+ * trabalhou há mais tempo), chama o modelo exigindo JSON com checkpoint
+ * v2 + arquivos INTEIROS, valida por schema, confere `from_version`,
+ * aplica, grava checkpoint e eventos, e deixa a tarefa em `validating`
+ * para o harness do navegador aprovar.
+ *
+ * 429 grava `cooldown_until` e passa o bastão; outra falha do provedor
+ * ou resposta inválida também passa o bastão quando há sucessor.
+ */
+import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { selectNextAvailableAgent, type AgentContext } from './state-machine.ts';
+import {
+  attachTodayUsage,
+  computeCostUsd,
+  getAgentWithKey,
+  recordUsageEvent,
+  updateAgent,
+  type AgentRow,
+  type AgentWithUsage,
+} from './agents.ts';
+import { decryptApiKey, KeysSecretMissingError } from './keys.ts';
+import {
+  errorCodeOf,
+  invoke,
+  translateErrorCode,
+  RateLimitError,
+  type AgentConfig,
+} from './adapters.ts';
+import type {
+  AgentInfo,
+  CheckpointRecord,
+  ProjectTask,
+  StudioProjectState,
+} from './types.ts';
+import type { EquipeTag } from './chat-project.ts';
+import { extractJson } from './planner.ts';
+
+export interface EquipeOut {
+  agentId: string | null;
+  authorName: string;
+  content: string;
+  tag: EquipeTag;
+}
+
+export interface LiveTurnResult {
+  state: StudioProjectState;
+  message: string;
+  equipe: EquipeOut[];
+  pedidos: string | null;
+}
+
+const MAX_TURN_OUTPUT_TOKENS = 6144;
+const MAX_PROMPT_FILES_CHARS = 40000;
+const MAX_FILE_CONTENT_CHARS = 12000;
+const MAX_MODIFIED_FILES = 6;
+const MAX_FILE_CONTENT_TOTAL = 60000;
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isNonEmptyString(v: unknown, max = 10000): v is string {
+  return typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+}
+
+/** Contextos do state machine a partir dos agentes reais + uso de hoje. */
+export function buildLiveAgentContexts(
+  agents: AgentWithUsage[],
+  lastDispatchedById: Map<string, string | null>
+): AgentContext[] {
+  const now = new Date();
+  return agents
+    .filter((a) => a.isEnabled)
+    .map((a) => {
+      const status =
+        a.status === 'warning'
+          ? 'warning_85'
+          : a.status === 'exhausted'
+            ? 'budget_exhausted'
+            : a.status === 'cooldown'
+              ? 'rate_limited_429'
+              : 'available';
+      const last = lastDispatchedById.get(a.id);
+      return {
+        id: a.id,
+        isEnabled: a.isEnabled,
+        // Capacidades são dicas, não papéis fixos: sem nenhuma marcada,
+        // o agente vale como generalista (não fica travado fora da rotação).
+        capabilities:
+          a.capabilities.length > 0 ? a.capabilities : ['code', 'planning', 'chat'],
+        status,
+        tokensUsed: a.usedTodayTokens,
+        reservedTokens: 0,
+        dailyLimit: a.dailyTokenLimit,
+        cooldownUntil: a.cooldownUntil ? new Date(a.cooldownUntil) : null,
+        lastDispatchedAt: last ? new Date(last) : null,
+      } satisfies AgentContext;
+    });
+}
+
+/**
+ * Sincroniza `state.agents` com os agentes reais (a faixa de agentes da
+ * tela passa a mostrar os agentes de `ai_agents` com o uso real de hoje).
+ * Preserva último despacho e custo acumulado quando o id já existia.
+ */
+export function syncStateAgents(
+  state: StudioProjectState,
+  agents: AgentWithUsage[],
+  extraTokensById: Map<string, number> = new Map(),
+  extraCostById: Map<string, number> = new Map(),
+  cooldownById: Map<string, string> = new Map(),
+  now = new Date()
+): AgentInfo[] {
+  const prev = new Map(state.agents.map((a) => [a.id, a]));
+  return agents
+    .filter((a) => a.isEnabled)
+    .map((a) => {
+      const old = prev.get(a.id);
+      const cooldown = cooldownById.get(a.id) ?? a.cooldownUntil;
+      const status =
+        a.status === 'warning'
+          ? 'warning_85'
+          : a.status === 'exhausted'
+            ? 'budget_exhausted'
+            : cooldown && new Date(cooldown).getTime() > now.getTime()
+              ? 'rate_limited_429'
+              : 'available';
+      return {
+        id: a.id,
+        displayName: a.displayName,
+        provider: a.providerKind,
+        modelName: a.modelName,
+        capabilities: a.capabilities,
+        isEnabled: a.isEnabled,
+        status,
+        dailyLimit: a.dailyTokenLimit,
+        tokensUsed: a.usedTodayTokens + (extraTokensById.get(a.id) ?? 0),
+        reservedTokens: 0,
+        costUsedUsd: Number(
+          ((old?.costUsedUsd ?? 0) + (extraCostById.get(a.id) ?? 0)).toFixed(6)
+        ),
+        cooldownUntil: cooldown,
+        lastDispatchedAt: old?.lastDispatchedAt ?? null,
+      } satisfies AgentInfo;
+    });
+}
+
+function findNextTask(state: StudioProjectState): ProjectTask | null {
+  return (
+    state.tasks.find((t) => {
+      if (t.status !== 'pending' && t.status !== 'assigned') return false;
+      return t.dependsOn.every(
+        (depId) => state.tasks.find((d) => d.id === depId)?.status === 'completed'
+      );
+    }) ?? null
+  );
+}
+
+function predecessorNote(state: StudioProjectState, task: ProjectTask): string {
+  const cps = state.checkpoints.filter((c) => c.taskId === task.id);
+  const last = cps[0] ?? state.checkpoints[0];
+  if (!last) return '(primeira tentativa: não há nota de antecessor)';
+  const parts = [
+    `Estratégia anterior: ${last.payload.approach_strategy}`,
+    `Nota do antecessor: ${last.payload.instructions_for_successor}`,
+  ];
+  if (last.payload.risks.length > 0) parts.push(`Riscos conhecidos: ${last.payload.risks.join('; ')}`);
+  if (task.lastFailureSource !== 'none') {
+    parts.push(`Última falha: ${task.lastFailureSource} (tentativa ${task.attemptCount}/${task.maxAttempts})`);
+  }
+  return parts.join('\n');
+}
+
+function buildTurnPrompt(
+  state: StudioProjectState,
+  task: ProjectTask,
+  opId: string,
+  agentId: string,
+  nextEpoch: number
+): { system: string; user: string } {
+  let totalChars = 0;
+  const filesText = state.files
+    .filter((f) => !f.isDeleted)
+    .map((f) => {
+      const remaining = MAX_PROMPT_FILES_CHARS - totalChars;
+      const content =
+        f.content.length > MAX_FILE_CONTENT_CHARS || f.content.length > remaining
+          ? `${f.content.slice(0, Math.max(0, Math.min(MAX_FILE_CONTENT_CHARS, remaining)))}${'\n…(conteúdo cortado para caber no prompt — devolva o arquivo inteiro mesmo assim)'}`
+          : f.content;
+      totalChars += content.length;
+      return `--- ${f.path} (versão atual ${f.currentVersion}) ---\n${content}`;
+    })
+    .join('\n\n');
+  const system = `Você é um agente de desenvolvimento de jogos HTML5 em uma equipe multi-IA. Escreva código real e jogável, sem placeholders. Regras duras: responda APENAS com JSON válido no formato {"checkpoint": {...}, "files": [{"path": "...", "action": "create|update|delete", "content": "..."}]}; os arquivos vão INTEIROS (nunca diff por linha); no máximo ~200 linhas alteradas no total; ES Modules nativos, sem bundler; index.html com canvas #game 800x500 e <script type="module" src="./src/main.js">; exponha o estado em window.__GAME_DEBUG__; zero erros de runtime. O checkpoint segue o schema v2: operation_id, task_id, agent_id e lease_epoch DEVEM ser exatamente os informados abaixo; status DEVE ser um destes — in_progress, ready_for_validation, handoff_limit, handoff_429, completed, failed — use ready_for_validation quando a tarefa estiver pronta para testar; modified_files precisa de from_version igual à versão atual do arquivo (0 para criar) e to_version = from_version + 1; instructions_for_successor com no mínimo 15 caracteres, concreta (módulo, função, contrato).`;
+  const user = [
+    `operation_id: ${opId}`,
+    `task_id: ${task.id}`,
+    `agent_id: ${agentId}`,
+    `lease_epoch: ${nextEpoch}`,
+    ``,
+    `Tarefa: ${task.title}`,
+    `Descrição: ${task.description}`,
+    `Contrato: ${JSON.stringify(task.interfaceContract)}`,
+    `Critérios de aceitação: ${task.acceptanceCriteria.join(' | ')}`,
+    `Tentativa ${task.attemptCount + 1} de ${task.maxAttempts}${task.requireStrategyChange ? ' — MUDE A ABORDAGEM: a anterior falhou duas vezes' : ''}`,
+    ``,
+    `Invariantes (não quebrar): ${state.invariants.join('; ')}`,
+    ``,
+    `Nota do antecessor:\n${predecessorNote(state, task)}`,
+    ``,
+    `Arquivos atuais:\n${filesText || '(nenhum arquivo ainda — crie index.html e src/main.js)'}`,
+  ].join('\n');
+  return { system, user };
+}
+
+const CHECKPOINT_STATUSES = [
+  'in_progress',
+  'ready_for_validation',
+  'handoff_limit',
+  'handoff_429',
+  'completed',
+  'failed',
+];
+/**
+ * O prompt e o schema dizem os valores válidos, mas modelos abertos
+ * (ex.: Groq gpt-oss) às vezes respondem com sinônimos ("done", "ready").
+ * Rejeitar por isso desperdiça um turno inteiro — e 3 respostas inválidas
+ * travam a tarefa. Normaliza antes de validar.
+ */
+const STATUS_ALIASES: Record<string, string> = {
+  done: 'completed',
+  complete: 'completed',
+  success: 'completed',
+  finished: 'completed',
+  ready: 'ready_for_validation',
+  'ready for validation': 'ready_for_validation',
+  'in progress': 'in_progress',
+  'in-progress': 'in_progress',
+  error: 'failed',
+  fail: 'failed',
+  handoff: 'handoff_limit',
+};
+
+const TURN_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    checkpoint: {
+      type: 'object',
+      properties: {
+        operation_id: { type: 'string' },
+        task_id: { type: 'string' },
+        agent_id: { type: 'string' },
+        lease_epoch: { type: 'integer' },
+        status: { type: 'string', enum: CHECKPOINT_STATUSES },
+        approach_strategy: { type: 'string' },
+        completed: { type: 'array', items: { type: 'string' } },
+        remaining: { type: 'array', items: { type: 'string' } },
+        modified_files: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string' },
+              action: { type: 'string' },
+              from_version: { type: 'integer' },
+              to_version: { type: 'integer' },
+              summary: { type: 'string' },
+            },
+            required: ['path', 'action', 'from_version', 'to_version'],
+          },
+        },
+        current_state: { type: 'object' },
+        test_result: { type: 'object' },
+        risks: { type: 'array', items: { type: 'string' } },
+        instructions_for_successor: { type: 'string' },
+      },
+      required: [
+        'operation_id',
+        'task_id',
+        'agent_id',
+        'lease_epoch',
+        'status',
+        'approach_strategy',
+        'completed',
+        'remaining',
+        'modified_files',
+        'current_state',
+        'test_result',
+        'risks',
+        'instructions_for_successor',
+      ],
+    },
+    files: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          action: { type: 'string' },
+          content: { type: 'string' },
+        },
+        required: ['path', 'action', 'content'],
+      },
+    },
+  },
+  required: ['checkpoint', 'files'],
+};
+
+interface ValidatedCheckpoint {
+  payload: CheckpointRecord['payload'];
+  files: { path: string; action: 'create' | 'update' | 'delete'; content: string }[];
+}
+
+const FAILURE_SOURCES = ['none', 'game_runtime', 'game_assertion', 'harness_error'] as const;
+
+function validateCheckpoint(
+  raw: unknown,
+  task: ProjectTask,
+  opId: string,
+  agentId: string,
+  nextEpoch: number,
+  state: StudioProjectState
+): { ok: true; value: ValidatedCheckpoint } | { ok: false; error: string } {
+  if (!isRecord(raw) || !isRecord(raw.checkpoint) || !Array.isArray(raw.files)) {
+    return { ok: false, error: 'A resposta não veio no formato {"checkpoint": ..., "files": [...]}.' };
+  }
+  const cp = raw.checkpoint;
+  const fail = (msg: string): { ok: false; error: string } => ({ ok: false, error: msg });
+  if (cp.operation_id !== opId) return fail('operation_id não confere com o turno.');
+  if (cp.task_id !== task.id) return fail('task_id não confere com a tarefa do turno.');
+  if (cp.agent_id !== agentId) return fail('agent_id não confere com o agente do turno.');
+  if (cp.lease_epoch !== nextEpoch) return fail('lease_epoch não confere com o turno.');
+  const rawStatus = typeof cp.status === 'string' ? cp.status.trim().toLowerCase() : '';
+  const normalizedStatus = STATUS_ALIASES[rawStatus] ?? rawStatus;
+  if (!CHECKPOINT_STATUSES.includes(normalizedStatus)) {
+    return fail(`status do checkpoint inválido (“${typeof cp.status === 'string' ? cp.status : 'ausente'}” — use ready_for_validation).`);
+  }
+  if (!isNonEmptyString(cp.approach_strategy, 1000)) {
+    return fail('approach_strategy inválida (muito curta ou ausente).');
+  }
+  if (!Array.isArray(cp.completed) || !cp.completed.every((c) => typeof c === 'string')) {
+    return fail('completed inválido.');
+  }
+  if (!Array.isArray(cp.remaining) || !cp.remaining.every((c) => typeof c === 'string')) {
+    return fail('remaining inválido.');
+  }
+  if (!Array.isArray(cp.modified_files) || cp.modified_files.length === 0) {
+    return fail('modified_files vazio — o turno precisa mudar ao menos um arquivo.');
+  }
+  if (cp.modified_files.length > MAX_MODIFIED_FILES) {
+    return fail(`modified_files com ${cp.modified_files.length} arquivos (máximo ${MAX_MODIFIED_FILES}).`);
+  }
+  if (!isRecord(cp.current_state) || typeof cp.current_state.is_runnable !== 'boolean') {
+    return fail('current_state inválido.');
+  }
+  if (!isRecord(cp.test_result)) return fail('test_result inválido.');
+  if (!Array.isArray(cp.risks) || cp.risks.length > 3 || !cp.risks.every((r) => typeof r === 'string')) {
+    return fail('risks inválido (máximo 3).');
+  }
+  if (!isNonEmptyString(cp.instructions_for_successor, 2000) || (cp.instructions_for_successor as string).trim().length < 15) {
+    return fail('instructions_for_successor muito curta (mínimo 15 caracteres).');
+  }
+  const filesByPath = new Map<string, { path: string; action: string; content: string }>();
+  let totalContent = 0;
+  for (const f of raw.files as unknown[]) {
+    if (!isRecord(f) || !isNonEmptyString(f.path, 200) || typeof f.content !== 'string') {
+      return fail('Um arquivo devolvido está sem path ou content.');
+    }
+    if (!['create', 'update', 'delete'].includes(f.action as string)) {
+      return fail(`Ação inválida no arquivo ${f.path}.`);
+    }
+    if (filesByPath.has(f.path as string)) return fail(`Arquivo duplicado: ${f.path}.`);
+    totalContent += (f.content as string).length;
+    filesByPath.set(f.path as string, {
+      path: f.path as string,
+      action: f.action as 'create' | 'update' | 'delete',
+      content: f.content as string,
+    });
+  }
+  if (totalContent > MAX_FILE_CONTENT_TOTAL) {
+    return fail(`Os arquivos somam ${totalContent} caracteres (máximo ${MAX_FILE_CONTENT_TOTAL}).`);
+  }
+  const currentByPath = new Map(state.files.map((f) => [f.path, f]));
+  const validatedFiles: ValidatedCheckpoint['files'] = [];
+  for (const m of cp.modified_files as unknown[]) {
+    if (!isRecord(m) || !isNonEmptyString(m.path, 200)) return fail('modified_files com entrada inválida.');
+    if (!['create', 'update', 'delete'].includes(m.action as string)) {
+      return fail(`Ação inválida em modified_files (${m.path}).`);
+    }
+    if (!Number.isInteger(m.from_version) || (m.from_version as number) < 0) {
+      return fail(`from_version inválido em ${m.path}.`);
+    }
+    if (!Number.isInteger(m.to_version) || (m.to_version as number) < 1) {
+      return fail(`to_version inválido em ${m.path}.`);
+    }
+    const file = filesByPath.get(m.path as string);
+    if (!file || file.action !== m.action) {
+      return fail(`O arquivo ${m.path} está em modified_files mas não veio com o conteúdo.`);
+    }
+    const current = currentByPath.get(m.path as string);
+    if (m.action === 'create') {
+      if (current && !current.isDeleted) return fail(`O arquivo ${m.path} já existe — use update.`);
+      if (m.from_version !== 0 || m.to_version !== 1) {
+        return fail(`from_version/to_version de criação inválidos em ${m.path}.`);
+      }
+    } else {
+      if (!current || current.isDeleted) {
+        return fail(`O arquivo ${m.path} não existe para ${m.action}.`);
+      }
+      if (m.from_version !== current.currentVersion) {
+        return fail(
+          `from_version de ${m.path} é ${m.from_version}, mas a versão atual é ${current.currentVersion} (o arquivo mudou desde o prompt).`
+        );
+      }
+      if (m.to_version !== (m.from_version as number) + 1) {
+        return fail(`to_version de ${m.path} deve ser from_version + 1.`);
+      }
+    }
+    validatedFiles.push(file as ValidatedCheckpoint['files'][number]);
+  }
+  for (const path of filesByPath.keys()) {
+    if (!(cp.modified_files as unknown[]).some((m) => isRecord(m) && m.path === path)) {
+      return fail(`O arquivo ${path} veio com conteúdo mas não está em modified_files.`);
+    }
+  }
+  const payload: CheckpointRecord['payload'] = {
+    operation_id: opId,
+    task_id: task.id,
+    agent_id: agentId,
+    lease_epoch: nextEpoch,
+    status: 'ready_for_validation',
+    approach_strategy: (cp.approach_strategy as string).trim(),
+    completed: cp.completed as string[],
+    remaining: cp.remaining as string[],
+    modified_files: (cp.modified_files as unknown[]).map((m) => {
+      const r = m as Record<string, unknown>;
+      return {
+        path: r.path as string,
+        action: r.action as 'create' | 'update' | 'delete',
+        from_version: r.from_version as number,
+        to_version: r.to_version as number,
+        summary: typeof r.summary === 'string' ? r.summary : '',
+      };
+    }),
+    current_state: {
+      is_runnable: (cp.current_state as Record<string, unknown>).is_runnable as boolean,
+      exposed_debug_globals: Array.isArray(
+        (cp.current_state as Record<string, unknown>).exposed_debug_globals
+      )
+        ? ((cp.current_state as Record<string, unknown>).exposed_debug_globals as string[])
+        : ['window.__GAME_DEBUG__'],
+      active_contracts: isRecord((cp.current_state as Record<string, unknown>).active_contracts)
+        ? ((cp.current_state as Record<string, unknown>).active_contracts as Record<string, string>)
+        : task.interfaceContract,
+    },
+    // O teste REAL ainda não rodou: o harness do navegador decide.
+    test_result: {
+      executed: false,
+      passed: false,
+      failure_source: 'none',
+      harness_run_id: null,
+      nonce: null,
+      project_snapshot_hash: null,
+      tested_files: validatedFiles.map((f) => {
+        const entry = (cp.modified_files as unknown[]).find(
+          (m) => isRecord(m) && m.path === f.path
+        ) as { to_version?: number } | undefined;
+        return { path: f.path, version: entry?.to_version ?? 1 };
+      }),
+      fps_measured: null,
+      logs: ['[HARNESS] Aguardando execução no navegador (aba Preview).'],
+    },
+    risks: cp.risks as string[],
+    instructions_for_successor: (cp.instructions_for_successor as string).trim(),
+  };
+  return { ok: true, value: { payload, files: validatedFiles } };
+}
+
+export interface RunLiveTurnInput {
+  supabase: SupabaseClient;
+  ownerId: string;
+  state: StudioProjectState;
+  agents: AgentWithUsage[];
+}
+
+/**
+ * Executa 1 turno live: escolhe tarefa + agente, chama o modelo, valida,
+ * aplica e deixa a tarefa em `validating` para o harness aprovar.
+ * Não lança: falhas do provedor viram passagem de bastão e mensagem.
+ */
+export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResult> {
+  const { supabase, ownerId, state, agents } = input;
+  const now = new Date();
+  const nowIso = now.toISOString();
+
+  const validatingTask = state.tasks.find((t) => t.status === 'validating');
+  if (validatingTask) {
+    return {
+      state,
+      message: `A tarefa “${validatingTask.title}” está aguardando o teste do navegador. Abra a aba Preview para o teste rodar e aprovar o turno.`,
+      equipe: [],
+      pedidos: null,
+    };
+  }
+
+  const nextTask = findNextTask(state);
+  if (!nextTask) {
+    if (state.tasks.length === 0) {
+      return {
+        state,
+        message: 'Nenhuma tarefa ainda. Faça um pedido no chat de Pedidos para o planejador criar as tarefas.',
+        equipe: [],
+        pedidos: null,
+      };
+    }
+    const allDone = state.tasks.every((t) => t.status === 'completed');
+    return {
+      state: allDone ? { ...state, status: 'completed' } : state,
+      message: allDone
+        ? 'Todas as tarefas foram concluídas!'
+        : 'Nenhuma tarefa elegível agora (dependências ou agentes indisponíveis).',
+      equipe: [],
+      pedidos: null,
+    };
+  }
+
+  const lastDispatchedById = new Map(
+    state.agents.map((a) => [a.id, a.lastDispatchedAt] as [string, string | null])
+  );
+  const contexts = buildLiveAgentContexts(agents, lastDispatchedById);
+  // Tarefa com sucessor designado (passagem de bastão): o sucessor assume
+  // de verdade; só escolhe outro agente se ele ficou indisponível.
+  const assignedCtx =
+    nextTask.assignedAgentId != null
+      ? selectNextAvailableAgent(
+          contexts.filter((c) => c.id === nextTask.assignedAgentId),
+          nextTask.requiredCapabilities,
+          null,
+          now
+        )
+      : null;
+  const chosenCtx =
+    assignedCtx ??
+    selectNextAvailableAgent(contexts, nextTask.requiredCapabilities, null, now);
+  if (!chosenCtx) {
+    return {
+      state,
+      message:
+        'Nenhum agente disponível no momento (todos em cooldown, pausados ou com o orçamento do dia esgotado). Verifique a aba APIs.',
+      equipe: [],
+      pedidos: null,
+    };
+  }
+  const chosen = agents.find((a) => a.id === chosenCtx.id)!;
+  const opId = crypto.randomUUID();
+  const nextEpoch = state.leaseEpoch + 1;
+  const cpId = `cp-${crypto.randomUUID().slice(0, 8)}`;
+
+  let row: AgentRow | null;
+  try {
+    row = await getAgentWithKey(supabase, chosen.id);
+  } catch {
+    row = null;
+  }
+  if (!row) {
+    return { state, message: 'Agente não encontrado.', equipe: [], pedidos: null };
+  }
+  let apiKey: string;
+  try {
+    apiKey = await decryptApiKey(row.apiKeyEnc);
+  } catch (error) {
+    if (error instanceof KeysSecretMissingError) {
+      return { state, message: error.message, equipe: [], pedidos: null };
+    }
+    return {
+      state,
+      message: 'Não consegui ler a chave salva deste agente. Cadastre a chave de novo na aba APIs.',
+      equipe: [],
+      pedidos: null,
+    };
+  }
+
+  const config: AgentConfig = {
+    id: row.id,
+    displayName: row.displayName,
+    providerKind: row.providerKind,
+    baseUrl: row.baseUrl,
+    modelName: row.modelName,
+    apiKey,
+  };
+  const { system, user: userPrompt } = buildTurnPrompt(state, nextTask, opId, row.id, nextEpoch);
+
+  let result;
+  try {
+    result = await invoke(config, {
+      system,
+      messages: [{ role: 'user', content: userPrompt }],
+      maxOutputTokens: MAX_TURN_OUTPUT_TOKENS,
+      lowThinking: true,
+      jsonSchema: TURN_JSON_SCHEMA,
+    });
+  } catch (error) {
+    const code = errorCodeOf(error);
+    await recordUsageEvent(supabase, {
+      ownerId,
+      agentId: row.id,
+      agentName: row.displayName,
+      providerKind: row.providerKind,
+      modelName: row.modelName,
+      projectId: state.id,
+      kind: 'turno',
+      inputTokens: 0,
+      outputTokens: 0,
+      costUsd: null,
+      ok: false,
+      errorCode: code,
+    });
+    const is429 = error instanceof RateLimitError;
+    const cooldownById = new Map<string, string>();
+    if (is429) {
+      const seconds = error.retryAfterSeconds ?? 60;
+      const until = new Date(Date.now() + seconds * 1000).toISOString();
+      cooldownById.set(row.id, until);
+      await updateAgent(supabase, row.id, { cooldownUntil: until });
+    }
+    // Timeout: o provedor estava lento. Um cooldown curto (5 min) evita
+    // que ele seja o primeiro escolhido em todo turno — falhas não somam
+    // tokens, então ele ficaria em 0% para sempre e travaria cada turno
+    // por até 120s antes do bastão passar para quem funciona.
+    if (code === 'timeout') {
+      const until = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      cooldownById.set(row.id, until);
+      try {
+        await updateAgent(supabase, row.id, { cooldownUntil: until });
+      } catch {
+        /* o bastão continua mesmo sem o cooldown */
+      }
+    }
+    // Erro persistente (sem créditos, chave inválida, modelo inexistente):
+    // não se resolve sozinho e, com 0% do orçamento usado, o agente seria o
+    // primeiro escolhido em todo turno. Pausa para o próximo turno já cair
+    // num agente que funciona. Reative na aba APIs depois de resolver.
+    const persistent =
+      code === 'no_credits' || code === 'auth' || code === 'model_not_found';
+    if (persistent) {
+      try {
+        await updateAgent(supabase, row.id, { isEnabled: false });
+      } catch {
+        /* a pausa é um detalhe; o bastão continua */
+      }
+    }
+    const successorCtx = selectNextAvailableAgent(
+      contexts,
+      nextTask.requiredCapabilities,
+      row.id,
+      now
+    );
+    const successor = successorCtx ? agents.find((a) => a.id === successorCtx.id) : null;
+    const synced = syncStateAgents(state, agents, new Map(), new Map(), cooldownById, now);
+    const nextState: StudioProjectState = {
+      ...state,
+      agents: synced,
+      leaseEpoch: nextEpoch,
+      tasks: state.tasks.map((t) =>
+        t.id === nextTask.id
+          ? {
+              ...t,
+              status: successor ? ('assigned' as const) : ('pending' as const),
+              assignedAgentId: successor?.id ?? null,
+            }
+          : t
+      ),
+      events: [
+        {
+          id: `evt-${crypto.randomUUID()}`,
+          taskId: nextTask.id,
+          agentId: row.id,
+          actorType: 'system' as const,
+          layer: 'raw' as const,
+          eventType: is429 ? 'agent_429_handoff' : 'agent_failed_handoff',
+          summary: is429
+            ? `${row.displayName} caiu por limite (429). Bastão transferido para ${successor?.displayName ?? 'fila de espera'} (epoch ${nextEpoch}).`
+            : `${row.displayName} falhou (${translateErrorCode(code)}). Bastão transferido para ${successor?.displayName ?? 'fila de espera'}.${persistent ? ` ${row.displayName} foi pausado automaticamente.` : ''}`,
+          createdAt: nowIso,
+        },
+        ...state.events,
+      ],
+    };
+    return {
+      state: nextState,
+      message: is429
+        ? `${row.displayName} bateu no limite (429) e passou o bastão para ${successor?.displayName ?? 'a fila'}. Toque em Executar para continuar.`
+        : `${row.displayName} falhou: ${translateErrorCode(code)}${persistent ? ' Ele foi pausado automaticamente — reative na aba APIs depois de resolver.' : ''} ${successor ? `${successor.displayName} assumiu — toque em Executar para continuar.` : 'Nenhum outro agente disponível.'}`,
+      equipe: [
+        {
+          agentId: row.id,
+          authorName: row.displayName,
+          content: is429
+            ? `${row.displayName} caiu por limite (429) na tarefa “${nextTask.title}” e passou o bastão para ${successor?.displayName ?? 'a fila de espera'}. Nada foi perdido.`
+            : `${row.displayName} falhou na tarefa “${nextTask.title}”: ${translateErrorCode(code)}${persistent ? ' Ele foi pausado automaticamente.' : ''} ${successor ? `${successor.displayName} assume no próximo turno.` : 'Sem sucessor disponível.'}`,
+          tag: 'bastao',
+        },
+      ],
+      pedidos: null,
+    };
+  }
+
+  const totalTokens = result.usage.inputTokens + result.usage.outputTokens;
+  const turnCost = computeCostUsd(
+    result.usage.inputTokens,
+    result.usage.outputTokens,
+    row.priceInPer1m,
+    row.priceOutPer1m
+  );
+
+  let parsed: unknown;
+  try {
+    parsed = extractJson(result.text);
+  } catch {
+    parsed = null;
+  }
+  const validated = parsed
+    ? validateCheckpoint(parsed, nextTask, opId, row.id, nextEpoch, state)
+    : { ok: false as const, error: 'A resposta do modelo não trouxe JSON válido.' };
+
+  if (!validated.ok) {
+    await recordUsageEvent(supabase, {
+      ownerId,
+      agentId: row.id,
+      agentName: row.displayName,
+      providerKind: row.providerKind,
+      modelName: row.modelName,
+      projectId: state.id,
+      kind: 'turno',
+      inputTokens: result.usage.inputTokens,
+      outputTokens: result.usage.outputTokens,
+      costUsd: turnCost,
+      ok: false,
+      errorCode: 'provider',
+    });
+    const attemptCount = nextTask.attemptCount + 1;
+    const blocked = attemptCount >= nextTask.maxAttempts;
+    const successorCtx = blocked
+      ? null
+      : selectNextAvailableAgent(contexts, nextTask.requiredCapabilities, row.id, now);
+    const successor = successorCtx ? agents.find((a) => a.id === successorCtx.id) : null;
+    const synced = syncStateAgents(
+      state,
+      agents,
+      new Map([[row.id, totalTokens]]),
+      turnCost !== null ? new Map([[row.id, turnCost]]) : new Map(),
+      new Map(),
+      now
+    );
+    const nextState: StudioProjectState = {
+      ...state,
+      agents: synced.map((a) =>
+        a.id === row.id ? { ...a, lastDispatchedAt: nowIso } : a
+      ),
+      totalCostUsd: Number((state.totalCostUsd + (turnCost ?? 0)).toFixed(6)),
+      tasks: state.tasks.map((t) =>
+        t.id === nextTask.id
+          ? {
+              ...t,
+              attemptCount,
+              status: blocked
+                ? ('blocked_user' as const)
+                : successor
+                  ? ('assigned' as const)
+                  : ('pending' as const),
+              assignedAgentId: successor?.id ?? null,
+              lastFailureSource: 'game_assertion' as const,
+            }
+          : t
+      ),
+      events: [
+        {
+          id: `evt-${crypto.randomUUID()}`,
+          taskId: nextTask.id,
+          agentId: row.id,
+          actorType: 'system' as const,
+          layer: 'raw' as const,
+          eventType: 'invalid_checkpoint',
+          summary: `${row.displayName} devolveu uma resposta inválida (${validated.error}). Tentativa ${attemptCount}/${nextTask.maxAttempts}.`,
+          createdAt: nowIso,
+        },
+        ...state.events,
+      ],
+    };
+    return {
+      state: nextState,
+      message: blocked
+        ? `A tarefa “${nextTask.title}” travou após ${nextTask.maxAttempts} tentativas inválidas. Veja o chat de Pedidos.`
+        : `Resposta inválida de ${row.displayName} (${validated.error}). ${successor ? `${successor.displayName} assume — toque em Executar para continuar.` : 'Sem outro agente disponível.'}`,
+      equipe: [
+        {
+          agentId: row.id,
+          authorName: row.displayName,
+          content: `Resposta inválida de ${row.displayName} na tarefa “${nextTask.title}”: ${validated.error} ${successor ? `${successor.displayName} assume com a nota do antecessor.` : 'Sem sucessor.'}`,
+          tag: 'risco',
+        },
+      ],
+      pedidos: blocked
+        ? `A tarefa “${nextTask.title}” travou após ${nextTask.maxAttempts} tentativas (respostas inválidas). Me diga como quer seguir — posso tentar outra abordagem ou simplificar a tarefa.`
+        : null,
+    };
+  }
+
+  // Aplicar os arquivos (validação de from_version já passou).
+  const { payload, files } = validated.value;
+  const updatedFiles = [...state.files];
+  const newVersions = [...state.fileVersions];
+  for (const f of files) {
+    const idx = updatedFiles.findIndex((x) => x.path === f.path);
+    const mod = payload.modified_files.find((m) => m.path === f.path)!;
+    if (f.action === 'create') {
+      const fileId = `file-${crypto.randomUUID().slice(0, 8)}`;
+      updatedFiles.push({
+        id: fileId,
+        path: f.path,
+        currentVersion: 1,
+        content: f.content,
+        isDeleted: false,
+        updatedByAgent: row.id,
+        updatedAt: nowIso,
+      });
+      newVersions.push({
+        id: `ver-${crypto.randomUUID().slice(0, 8)}`,
+        fileId,
+        path: f.path,
+        version: 1,
+        content: f.content,
+        isDeleted: false,
+        checkpointId: cpId,
+        createdByAgent: row.id,
+        createdAt: nowIso,
+      });
+    } else if (f.action === 'update') {
+      updatedFiles[idx] = {
+        ...updatedFiles[idx],
+        currentVersion: mod.to_version,
+        content: f.content,
+        isDeleted: false,
+        updatedByAgent: row.id,
+        updatedAt: nowIso,
+      };
+      newVersions.push({
+        id: `ver-${crypto.randomUUID().slice(0, 8)}`,
+        fileId: updatedFiles[idx].id,
+        path: f.path,
+        version: mod.to_version,
+        content: f.content,
+        isDeleted: false,
+        checkpointId: cpId,
+        createdByAgent: row.id,
+        createdAt: nowIso,
+      });
+    } else {
+      updatedFiles[idx] = {
+        ...updatedFiles[idx],
+        currentVersion: mod.to_version,
+        content: '',
+        isDeleted: true,
+        updatedByAgent: row.id,
+        updatedAt: nowIso,
+      };
+      newVersions.push({
+        id: `ver-${crypto.randomUUID().slice(0, 8)}`,
+        fileId: updatedFiles[idx].id,
+        path: f.path,
+        version: mod.to_version,
+        content: '',
+        isDeleted: true,
+        checkpointId: cpId,
+        createdByAgent: row.id,
+        createdAt: nowIso,
+      });
+    }
+  }
+
+  await recordUsageEvent(supabase, {
+    ownerId,
+    agentId: row.id,
+    agentName: row.displayName,
+    providerKind: row.providerKind,
+    modelName: row.modelName,
+    projectId: state.id,
+    kind: 'turno',
+    inputTokens: result.usage.inputTokens,
+    outputTokens: result.usage.outputTokens,
+    costUsd: turnCost,
+    ok: true,
+  });
+
+  const checkpoint: CheckpointRecord = {
+    id: cpId,
+    operationId: opId,
+    taskId: nextTask.id,
+    agentId: row.id,
+    turnNumber: state.checkpoints.length + 1,
+    leaseEpoch: nextEpoch,
+    status: 'ready_for_validation',
+    payload,
+    tokensSpent: totalTokens,
+    costUsd: turnCost ?? 0,
+    createdAt: nowIso,
+  };
+  const synced = syncStateAgents(
+    state,
+    agents,
+    new Map([[row.id, totalTokens]]),
+    turnCost !== null ? new Map([[row.id, turnCost]]) : new Map(),
+    new Map(),
+    now
+  );
+  const taskNumber = state.tasks.filter((t) => t.status !== 'pending').length + 1;
+  const nextState: StudioProjectState = {
+    ...state,
+    status: 'active',
+    activeAgentId: row.id,
+    activeTaskId: nextTask.id,
+    activeOperationId: opId,
+    leaseEpoch: nextEpoch,
+    totalCostUsd: Number((state.totalCostUsd + (turnCost ?? 0)).toFixed(6)),
+    agents: synced.map((a) =>
+      a.id === row.id ? { ...a, lastDispatchedAt: nowIso } : a
+    ),
+    tasks: state.tasks.map((t) =>
+      t.id === nextTask.id
+        ? { ...t, status: 'validating' as const, assignedAgentId: row.id }
+        : t
+    ),
+    files: updatedFiles,
+    fileVersions: newVersions,
+    checkpoints: [checkpoint, ...state.checkpoints],
+    events: [
+      {
+        id: `evt-${crypto.randomUUID()}`,
+        taskId: nextTask.id,
+        agentId: row.id,
+        actorType: 'agent' as const,
+        layer: 'raw' as const,
+        eventType: 'task_submitted',
+        summary: `${row.displayName} enviou o código da tarefa “${nextTask.title}” (epoch ${nextEpoch}). Aguardando o teste do navegador.`,
+        createdAt: nowIso,
+      },
+      ...state.events,
+    ],
+  };
+  return {
+    state: nextState,
+    message: `${row.displayName} enviou o código da tarefa “${nextTask.title}”. Abra a aba Preview para o teste rodar e aprovar o turno.`,
+    equipe: [
+      {
+        agentId: row.id,
+        authorName: row.displayName,
+        content: `${row.displayName} assumiu a tarefa ${taskNumber} “${nextTask.title}” (menor uso do dia: ${chosen.usedTodayPct}%) e enviou o código — aguardando o teste do navegador.`,
+        tag: 'assumiu',
+      },
+    ],
+    pedidos: null,
+  };
+}

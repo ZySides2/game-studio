@@ -7,6 +7,7 @@ import { Plus, X, Gamepad2 } from 'lucide-react';
 import type { ProjectSummary } from '@/lib/projects/store';
 import { AgentDot } from '@/components/AgentDot';
 import { agentInitial } from '@/lib/agents/colors';
+import { postAi } from '@/lib/ai-backend';
 
 function formatDate(iso: string): string {
   try {
@@ -76,10 +77,9 @@ export function ProjectsHome({
       // nada acontecia: o planejador só rodava na aba Pedidos. Agora o pedido
       // inicial já dispara o planejador sozinho (sem travar a navegação).
       if (data.id && prompt.trim()) {
-        fetch('/api/pedidos', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ projectId: data.id, content: prompt.trim() }),
+        postAi('/api/pedidos', 'planejar', {
+          projectId: data.id,
+          content: prompt.trim(),
         }).catch(() => {});
       }
       router.push(`/p/${data.id}`);

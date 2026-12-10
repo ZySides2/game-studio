@@ -1,0 +1,339 @@
+/**
+ * Acesso às tabelas `ai_agents` e `usage_events` (migração 002_v2.sql).
+ *
+ * Regras de segurança:
+ * - Toda consulta usa o cliente do usuário logado (RLS: cada um só vê as
+ *   próprias linhas).
+ * - NUNCA devolver `api_key_enc` ao navegador: os selects públicos usam
+ *   lista explícita de colunas. A chave cifrada só é lida no servidor, na
+ *   hora de chamar o provedor.
+ * - `usage_events` sempre grava os tokens REAIS devolvidos pela API.
+ */
+import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import type { ProviderKind } from './adapters.ts';
+
+export type { ProviderKind };
+
+export interface AgentPublic {
+  id: string;
+  displayName: string;
+  providerKind: ProviderKind;
+  baseUrl: string | null;
+  modelName: string;
+  keyLast4: string;
+  capabilities: string[];
+  dailyTokenLimit: number;
+  priceInPer1m: number | null;
+  priceOutPer1m: number | null;
+  priority: number;
+  isEnabled: boolean;
+  cooldownUntil: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Linha completa, só para uso no servidor (inclui a chave cifrada). */
+export interface AgentRow extends AgentPublic {
+  apiKeyEnc: string;
+}
+
+const PUBLIC_COLUMNS =
+  'id,display_name,provider_kind,base_url,model_name,key_last4,capabilities,daily_token_limit,price_in_per_1m,price_out_per_1m,priority,is_enabled,cooldown_until,created_at,updated_at';
+
+const ALL_COLUMNS = `${PUBLIC_COLUMNS},api_key_enc`;
+
+interface AgentDbRow {
+  id: string;
+  display_name: string;
+  provider_kind: ProviderKind;
+  base_url: string | null;
+  model_name: string;
+  key_last4: string;
+  capabilities: string[];
+  daily_token_limit: number;
+  price_in_per_1m: number | null;
+  price_out_per_1m: number | null;
+  priority: number;
+  is_enabled: boolean;
+  cooldown_until: string | null;
+  created_at: string;
+  updated_at: string;
+  api_key_enc?: string;
+}
+
+function toPublic(r: AgentDbRow): AgentPublic {
+  return {
+    id: r.id,
+    displayName: r.display_name,
+    providerKind: r.provider_kind,
+    baseUrl: r.base_url,
+    modelName: r.model_name,
+    keyLast4: r.key_last4,
+    capabilities: r.capabilities ?? [],
+    dailyTokenLimit: r.daily_token_limit,
+    priceInPer1m: r.price_in_per_1m,
+    priceOutPer1m: r.price_out_per_1m,
+    priority: r.priority,
+    isEnabled: r.is_enabled,
+    cooldownUntil: r.cooldown_until,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+function toRow(r: AgentDbRow): AgentRow {
+  return { ...toPublic(r), apiKeyEnc: r.api_key_enc ?? '' };
+}
+
+export const PROVIDER_KINDS: ProviderKind[] = ['anthropic', 'google', 'openai_compatible'];
+
+/** Agente com o uso de hoje e o status derivado (para a tela /apis). */
+export interface AgentWithUsage extends AgentPublic {
+  usedTodayTokens: number;
+  usedTodayPct: number;
+  status: 'available' | 'warning' | 'exhausted' | 'cooldown' | 'paused';
+}
+
+export function attachTodayUsage(
+  agents: AgentPublic[],
+  usage: Map<string, number>,
+  now = Date.now()
+): AgentWithUsage[] {
+  return agents.map((agent) => {
+    const usedTodayTokens = usage.get(agent.id) ?? 0;
+    const usedTodayPct =
+      agent.dailyTokenLimit > 0
+        ? Number(((usedTodayTokens / agent.dailyTokenLimit) * 100).toFixed(1))
+        : 0;
+    const inCooldown =
+      agent.cooldownUntil !== null && new Date(agent.cooldownUntil).getTime() > now;
+    const status: AgentWithUsage['status'] = !agent.isEnabled
+      ? 'paused'
+      : inCooldown
+        ? 'cooldown'
+        : usedTodayPct >= 100
+          ? 'exhausted'
+          : usedTodayPct >= 85
+            ? 'warning'
+            : 'available';
+    return { ...agent, usedTodayTokens, usedTodayPct, status };
+  });
+}
+
+export function isProviderKind(value: unknown): value is ProviderKind {
+  return typeof value === 'string' && (PROVIDER_KINDS as string[]).includes(value);
+}
+
+export async function listAgents(supabase: SupabaseClient): Promise<AgentPublic[]> {
+  const { data, error } = await supabase
+    .from('ai_agents')
+    .select(PUBLIC_COLUMNS)
+    .order('priority', { ascending: true })
+    .order('created_at', { ascending: true });
+  if (error) throw new Error(error.message);
+  return ((data ?? []) as AgentDbRow[]).map(toPublic);
+}
+
+export async function getAgent(supabase: SupabaseClient, id: string): Promise<AgentPublic | null> {
+  const { data, error } = await supabase
+    .from('ai_agents')
+    .select(PUBLIC_COLUMNS)
+    .eq('id', id)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return data ? toPublic(data as AgentDbRow) : null;
+}
+
+/** Só no servidor: devolve a linha com a chave cifrada para chamar o provedor. */
+export async function getAgentWithKey(
+  supabase: SupabaseClient,
+  id: string
+): Promise<AgentRow | null> {
+  const { data, error } = await supabase
+    .from('ai_agents')
+    .select(ALL_COLUMNS)
+    .eq('id', id)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return data ? toRow(data as AgentDbRow) : null;
+}
+
+export interface CreateAgentInput {
+  displayName: string;
+  providerKind: ProviderKind;
+  baseUrl: string | null;
+  modelName: string;
+  apiKeyEnc: string;
+  keyLast4: string;
+  capabilities: string[];
+  dailyTokenLimit: number;
+  priceInPer1m: number | null;
+  priceOutPer1m: number | null;
+  priority: number;
+}
+
+export async function createAgent(
+  supabase: SupabaseClient,
+  ownerId: string,
+  input: CreateAgentInput
+): Promise<AgentPublic> {
+  const { data, error } = await supabase
+    .from('ai_agents')
+    .insert({
+      owner_id: ownerId,
+      display_name: input.displayName,
+      provider_kind: input.providerKind,
+      base_url: input.baseUrl,
+      model_name: input.modelName,
+      api_key_enc: input.apiKeyEnc,
+      key_last4: input.keyLast4,
+      capabilities: input.capabilities,
+      daily_token_limit: input.dailyTokenLimit,
+      price_in_per_1m: input.priceInPer1m,
+      price_out_per_1m: input.priceOutPer1m,
+      priority: input.priority,
+    })
+    .select(PUBLIC_COLUMNS)
+    .single();
+  if (error) throw new Error(error.message);
+  return toPublic(data as AgentDbRow);
+}
+
+export interface UpdateAgentInput {
+  displayName?: string;
+  providerKind?: ProviderKind;
+  baseUrl?: string | null;
+  modelName?: string;
+  apiKeyEnc?: string;
+  keyLast4?: string;
+  capabilities?: string[];
+  dailyTokenLimit?: number;
+  priceInPer1m?: number | null;
+  priceOutPer1m?: number | null;
+  priority?: number;
+  isEnabled?: boolean;
+  cooldownUntil?: string | null;
+}
+
+export async function updateAgent(
+  supabase: SupabaseClient,
+  id: string,
+  patch: UpdateAgentInput
+): Promise<AgentPublic | null> {
+  const row: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  if (patch.displayName !== undefined) row.display_name = patch.displayName;
+  if (patch.providerKind !== undefined) row.provider_kind = patch.providerKind;
+  if (patch.baseUrl !== undefined) row.base_url = patch.baseUrl;
+  if (patch.modelName !== undefined) row.model_name = patch.modelName;
+  if (patch.apiKeyEnc !== undefined) row.api_key_enc = patch.apiKeyEnc;
+  if (patch.keyLast4 !== undefined) row.key_last4 = patch.keyLast4;
+  if (patch.capabilities !== undefined) row.capabilities = patch.capabilities;
+  if (patch.dailyTokenLimit !== undefined) row.daily_token_limit = patch.dailyTokenLimit;
+  if (patch.priceInPer1m !== undefined) row.price_in_per_1m = patch.priceInPer1m;
+  if (patch.priceOutPer1m !== undefined) row.price_out_per_1m = patch.priceOutPer1m;
+  if (patch.priority !== undefined) row.priority = patch.priority;
+  if (patch.isEnabled !== undefined) row.is_enabled = patch.isEnabled;
+  if (patch.cooldownUntil !== undefined) row.cooldown_until = patch.cooldownUntil;
+  const { data, error } = await supabase
+    .from('ai_agents')
+    .update(row)
+    .eq('id', id)
+    .select(PUBLIC_COLUMNS)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return data ? toPublic(data as AgentDbRow) : null;
+}
+
+export async function deleteAgent(supabase: SupabaseClient, id: string): Promise<void> {
+  const { error } = await supabase.from('ai_agents').delete().eq('id', id);
+  if (error) throw new Error(error.message);
+}
+
+/** Custo em dólares com os preços informados pelo usuário; null quando não há preço. */
+export function computeCostUsd(
+  inputTokens: number,
+  outputTokens: number,
+  priceInPer1m: number | null,
+  priceOutPer1m: number | null
+): number | null {
+  if (priceInPer1m === null || priceOutPer1m === null) return null;
+  const cost = (inputTokens / 1_000_000) * priceInPer1m + (outputTokens / 1_000_000) * priceOutPer1m;
+  return Number(cost.toFixed(6));
+}
+
+export type UsageKind = 'papo' | 'pedido' | 'equipe' | 'planejador' | 'turno' | 'teste' | 'revisao';
+
+export interface RecordUsageInput {
+  ownerId: string;
+  agentId: string | null;
+  agentName: string;
+  providerKind: string;
+  modelName: string;
+  projectId?: string | null;
+  kind: UsageKind;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number | null;
+  ok: boolean;
+  errorCode?: string | null;
+}
+
+/** Grava um evento de uso. Nunca lança: falha de gravação não pode quebrar a resposta. */
+export async function recordUsageEvent(
+  supabase: SupabaseClient,
+  input: RecordUsageInput
+): Promise<void> {
+  try {
+    const { error } = await supabase.from('usage_events').insert({
+      owner_id: input.ownerId,
+      agent_id: input.agentId,
+      agent_name: input.agentName,
+      provider_kind: input.providerKind,
+      model_name: input.modelName,
+      project_id: input.projectId ?? null,
+      kind: input.kind,
+      input_tokens: input.inputTokens,
+      output_tokens: input.outputTokens,
+      cost_usd: input.costUsd,
+      ok: input.ok,
+      error_code: input.errorCode ?? null,
+    });
+    if (error) console.error('[usage_events] falha ao gravar:', error.message);
+  } catch (err) {
+    console.error('[usage_events] falha ao gravar:', err instanceof Error ? err.message : err);
+  }
+}
+
+/** Início de hoje no fuso America/Sao_Paulo (UTC-3 o ano todo, sem horário de verão). */
+export function startOfTodaySaoPauloISO(now = new Date()): string {
+  const sp = new Date(now.getTime() - 3 * 60 * 60 * 1000);
+  return new Date(
+    Date.UTC(sp.getUTCFullYear(), sp.getUTCMonth(), sp.getUTCDate(), 3, 0, 0)
+  ).toISOString();
+}
+
+/** Tokens (entrada + saída) usados hoje por agente. Devolve mapa agentId → tokens. */
+export async function todayUsageByAgent(
+  supabase: SupabaseClient,
+  ownerId: string
+): Promise<Map<string, number>> {
+  const totals = new Map<string, number>();
+  const { data, error } = await supabase
+    .from('usage_events')
+    .select('agent_id,input_tokens,output_tokens')
+    .eq('owner_id', ownerId)
+    .gte('created_at', startOfTodaySaoPauloISO());
+  if (error) throw new Error(error.message);
+  for (const row of (data ?? []) as {
+    agent_id: string | null;
+    input_tokens: number;
+    output_tokens: number;
+  }[]) {
+    if (!row.agent_id) continue;
+    totals.set(
+      row.agent_id,
+      (totals.get(row.agent_id) ?? 0) + (row.input_tokens ?? 0) + (row.output_tokens ?? 0)
+    );
+  }
+  return totals;
+}

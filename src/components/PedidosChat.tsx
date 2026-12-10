@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Send, Loader2, User, Bot } from 'lucide-react';
 import type { ProjectMessageRow } from '@/lib/chat/project';
+import { postAi } from '@/lib/ai-backend';
 
 interface Props {
   projectId: string;
@@ -71,11 +72,7 @@ export function PedidosChat({ projectId, refreshKey, onPlanDone, onWorkingChange
     };
     setMessages((m) => [...m, optimistic]);
     try {
-      const res = await fetch('/api/pedidos', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ projectId, content }),
-      });
+      const res = await postAi('/api/pedidos', 'planejar', { projectId, content });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setSendError(
@@ -104,15 +101,15 @@ export function PedidosChat({ projectId, refreshKey, onPlanDone, onWorkingChange
       setReviewing(true);
       onWorkingChange?.('Outra IA revisando o plano…');
       try {
-        await fetch('/api/review', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
+        await postAi(
+          '/api/review',
+          'revisar',
+          {
             projectId,
             plannerAgentId: (data as { agentId?: string | null }).agentId ?? null,
-          }),
-          signal: AbortSignal.timeout(7000),
-        });
+          },
+          { signal: AbortSignal.timeout(7000) },
+        );
       } catch {
         /* a revisão é um extra; o plano continua valendo */
       } finally {
