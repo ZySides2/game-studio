@@ -64,3 +64,33 @@ export function findProviderLimit(
     null
   );
 }
+
+/**
+ * Limite conhecido do modelo (tabela provider_limits): carrega a linha do
+ * agente e casa exata por (provedor, modelo, baseUrl) e, sem ela, a
+ * genérica (baseUrl ''). Sem linha ou sem tabela, devolve null — o
+ * chamador segue com os tetos padrão. Nunca lança.
+ */
+export async function loadProviderLimit(
+  supabase: SupabaseClient,
+  providerKind: string,
+  modelName: string,
+  baseUrl: string | null
+): Promise<ProviderLimit | null> {
+  try {
+    const { data, error } = await supabase
+      .from('provider_limits')
+      .select('*')
+      .eq('provider_kind', providerKind)
+      .eq('model_name', modelName);
+    if (error || !Array.isArray(data)) return null;
+    return findProviderLimit(
+      (data as Array<Record<string, unknown>>).map(toProviderLimit),
+      providerKind,
+      modelName,
+      baseUrl
+    );
+  } catch {
+    return null;
+  }
+}

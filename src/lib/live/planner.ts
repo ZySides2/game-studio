@@ -34,10 +34,11 @@ import {
   translateErrorCode,
   type AgentConfig,
 } from '@/lib/providers/adapters';
-import type { ProjectTask, StudioProjectState } from '@/lib/types';
+import type { ProjectTask, ProviderLimit, StudioProjectState } from '@/lib/types';
 import { insertProjectMessage } from '@/lib/chat/project';
 import { normalizeTitleKey, titlesSimilar } from '@/lib/live/title-keys';
 import { isApprovalMessage } from '@/lib/live/approval';
+import { loadProviderLimit } from '@/lib/limits/store';
 
 type UserClient = NonNullable<Awaited<ReturnType<typeof getUserClient>>>;
 
@@ -52,6 +53,38 @@ export interface PlanTaskDraft {
 const MAX_TASKS_PER_PLAN = 8;
 const MAX_FILE_SNIPPET = 1500;
 const MAX_PLAN_FILES = 6;
+const MAX_PLAN_OUTPUT_TOKENS = 8192;
+const DEFAULT_PLAN_OUTPUT_TOKENS = 4096;
+const PLAN_OUTPUT_TPM_MARGIN = 500;
+const PLAN_OUTPUT_MIN_TOKENS = 2048;
+
+/**
+ * Teto de saída efetivo do planejador: igual ao do turno — o pedido + o
+ * teto de saída + margem cabem no TPM conhecido do modelo, para o plano
+ * não ser cortado no meio do JSON. Sem limite conhecido (sem linha em
+ * provider_limits, ou linha sem saída máxima nem TPM), mantém 4096, o
+ * teto fixo antigo. O piso de 2048 garante espaço para o modelo pensar
+ * + responder. Puro — testável.
+ *
+ * Provado 2026-12-11 03:11: o plano do "Battle 2d teste" (9 tarefas) foi
+ * cortado no teto fixo de 4096 — Groq 20b, provider_400 json_validate_failed
+ * com failed_generation cortado no meio do JSON — enquanto o plano que deu
+ * certo às 03:12 usou 4372 tokens.
+ */
+export function effectivePlanOutputCap(promptTokens: number, limit: ProviderLimit | null): number {
+  if (!limit || (!limit.maxOutputTokens && !limit.tpmLimit)) {
+    return DEFAULT_PLAN_OUTPUT_TOKENS;
+  }
+  let cap = MAX_PLAN_OUTPUT_TOKENS;
+  if (limit.maxOutputTokens) cap = Math.min(cap, limit.maxOutputTokens);
+  if (limit.tpmLimit) {
+    cap = Math.min(
+      cap,
+      Math.max(PLAN_OUTPUT_MIN_TOKENS, limit.tpmLimit - promptTokens - PLAN_OUTPUT_TPM_MARGIN)
+    );
+  }
+  return cap;
+}
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -345,12 +378,23 @@ async function attemptPlan(
     apiKey,
   };
   const { system, user: userPrompt } = buildPlanPrompt(state, trimmed);
+  // Limite real do modelo (tabela provider_limits): o teto de saída do
+  // planejador cabe no TPM conhecido — o teto fixo de 4096 cortava o
+  // plano no meio do JSON (Battle 2d teste, 03:11 UTC).
+  const providerLimit = await loadProviderLimit(
+    supabase,
+    row.providerKind,
+    row.modelName,
+    row.baseUrl ?? ''
+  );
+  const promptTokens = Math.ceil((system.length + userPrompt.length) / 4);
+  const maxOutputTokens = effectivePlanOutputCap(promptTokens, providerLimit);
   let result;
   try {
     result = await invoke(config, {
       system,
       messages: [{ role: 'user', content: userPrompt }],
-      maxOutputTokens: 4096,
+      maxOutputTokens,
       lowThinking: true,
       jsonSchema: PLAN_JSON_SCHEMA,
       timeoutMs,

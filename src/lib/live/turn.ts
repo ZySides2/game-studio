@@ -53,6 +53,7 @@ import {
   selectQualitySuccessor,
   type CapacityEntry,
 } from '@/lib/live/capacity-rank';
+import { loadProviderLimit } from '@/lib/limits/store';
 
 export interface EquipeOut {
   agentId: string | null;
@@ -473,55 +474,6 @@ export function parseLimitFromError(message: string): { tpmLimit?: number; rpmLi
     }
   }
   return out;
-}
-
-function toProviderLimit(row: Record<string, unknown>): ProviderLimit {
-  const num = (v: unknown): number | null =>
-    typeof v === 'number' && Number.isFinite(v) ? v : null;
-  return {
-    providerKind: typeof row.provider_kind === 'string' ? row.provider_kind : '',
-    modelName: typeof row.model_name === 'string' ? row.model_name : '',
-    baseUrl: typeof row.base_url === 'string' ? row.base_url : '',
-    contextWindowTokens: num(row.context_window_tokens),
-    maxOutputTokens: num(row.max_output_tokens),
-    tpmLimit: num(row.tpm_limit),
-    rpmLimit: num(row.rpm_limit),
-    rpdLimit: num(row.rpd_limit),
-    tpdLimit: num(row.tpd_limit),
-    source: row.source === 'learned' ? 'learned' : 'documented',
-    sourceDetail: typeof row.source_detail === 'string' ? row.source_detail : null,
-    learnedAt: typeof row.learned_at === 'string' ? row.learned_at : null,
-  };
-}
-
-/**
- * Limite conhecido do modelo (tabela provider_limits): casa exata por
- * (provider, modelo, baseUrl) e, sem ela, a genérica (baseUrl ''). Sem
- * linha ou sem tabela, devolve null — o turno segue com os tetos padrão.
- */
-export async function loadProviderLimit(
-  supabase: SupabaseClient,
-  providerKind: string,
-  modelName: string,
-  baseUrl: string | null
-): Promise<ProviderLimit | null> {
-  try {
-    const { data, error } = await supabase
-      .from('provider_limits')
-      .select('*')
-      .eq('provider_kind', providerKind)
-      .eq('model_name', modelName);
-    if (error || !Array.isArray(data)) return null;
-    const rows = (data as Array<Record<string, unknown>>).map(toProviderLimit);
-    const base = baseUrl ?? '';
-    return (
-      rows.find((r) => r.baseUrl === base) ??
-      rows.find((r) => r.baseUrl === '') ??
-      null
-    );
-  } catch {
-    return null;
-  }
 }
 
 /**
