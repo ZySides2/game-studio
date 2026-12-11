@@ -99,11 +99,24 @@ export class ProviderError extends Error {
   }
 }
 
-function parseRetryAfter(res: Response): number {
+/**
+ * Lê o Retry-After da resposta 429 — segundos ("120"), data HTTP
+ * ("Wed, 21 Oct 2015 07:28:00 GMT") ou retry-after-ms. Data no passado
+ * ou valor inválido vira o padrão de 60s (não se martela o provedor).
+ * Exportado para o cliente (dashboard) ler o header da rota também.
+ * Fase 1, item 5: antes só lia segundos inteiros — data HTTP virava
+ * NaN e caía no padrão, desperdiçando o atraso real do provedor.
+ */
+export function parseRetryAfter(res: Response): number {
   const raw = res.headers.get('retry-after');
   if (raw) {
     const seconds = Number.parseInt(raw, 10);
     if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds, 3600);
+    const dateMs = Date.parse(raw);
+    if (Number.isFinite(dateMs)) {
+      const diffSeconds = Math.ceil((dateMs - Date.now()) / 1000);
+      if (diffSeconds > 0) return Math.min(diffSeconds, 3600);
+    }
   }
   const ms = res.headers.get('retry-after-ms');
   if (ms) {

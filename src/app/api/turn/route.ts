@@ -95,15 +95,21 @@ async function handleTurn(
         auto,
         assets,
       });
-      return NextResponse.json({
-        state: result.state,
-        message: result.message,
-        equipe: result.equipe,
-        pedidos: result.pedidos,
-        retryable: result.retryable ?? null,
-        continueWithSuccessor: result.continueWithSuccessor ?? false,
-        qualityRetry: result.qualityRetry ?? false,
-      });
+      // Fase 1, item 5: o Retry-After real vai no header também — o
+      // cliente lê o header no caminho !res.ok e o corpo no caminho ok.
+      const retryAfter = result.retryable?.retryAfterSeconds;
+      return NextResponse.json(
+        {
+          state: result.state,
+          message: result.message,
+          equipe: result.equipe,
+          pedidos: result.pedidos,
+          retryable: result.retryable ?? null,
+          continueWithSuccessor: result.continueWithSuccessor ?? false,
+          qualityRetry: result.qualityRetry ?? false,
+        },
+        retryAfter ? { headers: { 'retry-after': String(retryAfter) } } : undefined
+      );
     }
 
     const agentContexts: AgentContext[] = state.agents.map((a) => ({

@@ -118,14 +118,23 @@ Deno.serve(async (req) => {
       error instanceof Error ? error.message : error,
     );
   }
-  return json({
-    state: res.state,
-    message: res.message,
-    equipe: res.equipe,
-    pedidos: res.pedidos,
-    version: res.version,
-    retryable: res.retryable ?? null,
-    continueWithSuccessor: (res.continueWithSuccessor as boolean | undefined) ?? false,
-    qualityRetry: (res.qualityRetry as boolean | undefined) ?? false,
-  });
+  // Fase 1, item 5: o Retry-After real vai no header também — o cliente
+  // lê o header no caminho !res.ok e o corpo no caminho ok.
+  const retryAfter = (
+    res.retryable as { retryAfterSeconds?: number } | null | undefined
+  )?.retryAfterSeconds;
+  return json(
+    {
+      state: res.state,
+      message: res.message,
+      equipe: res.equipe,
+      pedidos: res.pedidos,
+      version: res.version,
+      retryable: res.retryable ?? null,
+      continueWithSuccessor: (res.continueWithSuccessor as boolean | undefined) ?? false,
+      qualityRetry: (res.qualityRetry as boolean | undefined) ?? false,
+    },
+    200,
+    retryAfter ? { 'retry-after': String(retryAfter) } : {}
+  );
 });

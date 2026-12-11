@@ -1433,9 +1433,12 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
     // tentar de novo sozinho (retry automático, máx. 2 por tarefa — ver
     // StudioDashboard). Erros persistentes (sem créditos, chave, modelo)
     // e respostas inválidas NÃO são transitórios: o bastão já cobre.
+    // Fase 1, item 5: o retry-after é o valor REAL do provedor, com
+    // clamp [10, 300]s (antes [30, 120]) — esperar o tempo certo em vez
+    // de tentar cedo demais e tomar outro 429, ou tarde demais.
     const transientRetryAfter: number | null =
       code === 'rate_limit'
-        ? Math.min(Math.max(error instanceof RateLimitError ? error.retryAfterSeconds : 60, 30), 120)
+        ? Math.min(Math.max(error instanceof RateLimitError ? error.retryAfterSeconds : 60, 10), 300)
         : code === 'provider_413'
           ? 60
           : code === 'provider_500' || code === 'provider_502' || code === 'provider_503' || code === 'timeout'
@@ -1443,7 +1446,10 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
             : null;
     const cooldownById = new Map<string, string>();
     if (is429) {
-      const seconds = error.retryAfterSeconds ?? 60;
+      // O cooldown usa o MESMO valor (com clamp) que o laço vai esperar:
+      // o agente volta quando a nova tentativa dispara. O valor bruto do
+      // provedor fica no error_detail do evento de uso.
+      const seconds = transientRetryAfter ?? 60;
       const until = new Date(Date.now() + seconds * 1000).toISOString();
       cooldownById.set(row.id, until);
       await updateAgent(supabase, row.id, { cooldownUntil: until });

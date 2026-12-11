@@ -13,10 +13,14 @@ const CORS_HEADERS: Record<string, string> = {
 };
 
 /** Resposta JSON com os headers de CORS. */
-export function json(data: unknown, status = 200): Response {
+export function json(
+  data: unknown,
+  status = 200,
+  extraHeaders: Record<string, string> = {}
+): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { ...CORS_HEADERS, 'content-type': 'application/json' },
+    headers: { ...CORS_HEADERS, 'content-type': 'application/json', ...extraHeaders },
   });
 }
 

@@ -10,6 +10,7 @@ import { LOOP_CRITERIA_RE } from '@/lib/harness/bundler';
 import { PedidosChat } from '@/components/PedidosChat';
 import { EquipeChat } from '@/components/EquipeChat';
 import { postAi, isEdgeBackend } from '@/lib/ai-backend';
+import { parseRetryAfter } from '@/lib/providers/adapters';
 import { buildGameZip, triggerBlobDownload } from '@/lib/download-zip';
 import type { AssetItem } from '@/lib/assets/types';
 import {
@@ -434,9 +435,12 @@ export function StudioDashboard({
       if (!res.ok) {
         // Erro HTTP do turno (429/413/5xx da Edge/Vercel): transitório —
         // tenta de novo sozinho se a continuação estiver ligada.
+        // Fase 1, item 5: usa o Retry-After real da resposta quando o
+        // servidor (ou a plataforma) mandou um — segundos ou data HTTP.
+        // Sem header, o fallback continua 60s (429/413) / 15s (5xx).
         const transientSeconds =
           res.status === 429 || res.status === 413
-            ? 60
+            ? parseRetryAfter(res)
             : res.status >= 500 && res.status < 600
               ? 15
               : null;
