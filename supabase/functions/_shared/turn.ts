@@ -48,6 +48,10 @@ import {
   classifyProviderErrorCode,
   designateQualityNext,
 } from './failure-class.ts';
+import {
+  selectQualitySuccessor,
+  type CapacityEntry,
+} from './capacity-rank.ts';
 
 export interface EquipeOut {
   agentId: string | null;
@@ -1279,6 +1283,30 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
     state.agents.map((a) => [a.id, a.lastDispatchedAt] as [string, string | null])
   );
   const contexts = buildLiveAgentContexts(agents, lastDispatchedById);
+  // Entradas de capacidade (Fase 1, item 2): carregadas sob demanda, só
+  // quando uma falha de qualidade precisa escolher o sucessor — 1 consulta
+  // por agente em provider_limits, com cache no turno.
+  let capacityEntriesCache: CapacityEntry[] | null = null;
+  async function loadCapacityEntries(): Promise<CapacityEntry[]> {
+    if (capacityEntriesCache) return capacityEntriesCache;
+    const entries: CapacityEntry[] = [];
+    for (const a of agents) {
+      const limit = await loadProviderLimit(supabase, a.providerKind, a.modelName, a.baseUrl);
+      entries.push({
+        agentId: a.id,
+        providerKind: a.providerKind,
+        modelName: a.modelName,
+        baseUrl: a.baseUrl,
+        priceInPer1m: a.priceInPer1m,
+        priceOutPer1m: a.priceOutPer1m,
+        isEnabled: a.isEnabled,
+        contextWindowTokens: limit?.contextWindowTokens ?? null,
+        maxOutputTokens: limit?.maxOutputTokens ?? null,
+      });
+    }
+    capacityEntriesCache = entries;
+    return entries;
+  }
   // Tarefa com sucessor designado (passagem de bastão): o sucessor assume
   // de verdade; só escolhe outro agente se ele ficou indisponível.
   const assignedCtx =
@@ -1440,19 +1468,31 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
         /* a pausa é um detalhe; o bastão continua */
       }
     }
-    const successorCtx = selectNextAvailableAgent(
-      contexts,
-      nextTask.requiredCapabilities,
-      row.id,
-      now
-    );
+    const failureKind = classifyProviderErrorCode(code);
+    // Fase 1, item 2: o sucessor da falha de qualidade repetida sobe por
+    // capacidade (degrau acima entre os gratuitos); indisponibilidade
+    // continua passando o bastão pelo seletor antigo (menor % do dia).
+    const successorCtx =
+      failureKind === 'quality'
+        ? await selectQualitySuccessor(
+            contexts,
+            nextTask.requiredCapabilities,
+            await loadCapacityEntries(),
+            row.id,
+            now
+          )
+        : selectNextAvailableAgent(
+            contexts,
+            nextTask.requiredCapabilities,
+            row.id,
+            now
+          );
     const successor = successorCtx ? agents.find((a) => a.id === successorCtx.id) : null;
     // Fase 1, item 1: falha de QUALIDADE (ex.: provider_400 =
     // json_validate_failed do Groq) não passa o bastão de primeira — o
     // MESMO agente tenta de novo uma vez com o erro exato. Só na segunda
     // falha seguida sobe para o próximo. Indisponibilidade passa o bastão
     // como sempre e fecha o episódio de qualidade (flag desliga).
-    const failureKind = classifyProviderErrorCode(code);
     const qualityDesignation =
       failureKind === 'quality'
         ? designateQualityNext(
@@ -1585,7 +1625,13 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
     const blocked = attemptCount >= nextTask.maxAttempts;
     const successorCtx = blocked
       ? null
-      : selectNextAvailableAgent(contexts, nextTask.requiredCapabilities, row.id, now);
+      : await selectQualitySuccessor(
+          contexts,
+          nextTask.requiredCapabilities,
+          await loadCapacityEntries(),
+          row.id,
+          now
+        );
     const successor = successorCtx ? agents.find((a) => a.id === successorCtx.id) : null;
     // Fase 1, item 1: resposta inválida é falha de QUALIDADE — o MESMO
     // agente tenta de novo uma vez com o erro exato e o resumo do que ele

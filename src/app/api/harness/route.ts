@@ -4,6 +4,9 @@ import { runOnProject } from '@/lib/projects/store';
 import { decideHarness, type HarnessFailureSource } from '@/lib/live/harness';
 import { insertProjectMessage } from '@/lib/chat/project';
 import type { EquipeTag } from '@/lib/chat/project';
+import { listAgents } from '@/lib/agents/store';
+import { findProviderLimit, listProviderLimits } from '@/lib/limits/store';
+import type { CapacityEntry } from '@/lib/live/capacity-rank';
 
 /**
  * POST /api/harness — o servidor decide aprovar/reprovar o turno a partir
@@ -72,6 +75,34 @@ export async function POST(req: NextRequest) {
   const fps =
     typeof body.fps === 'number' && Number.isFinite(body.fps) ? Math.round(body.fps) : null;
 
+  // Entradas de capacidade (Fase 1, item 2): a decisão do harness é pura,
+  // então a ordem da escada chega pronta — ai_agents (preço, habilitado)
+  // + provider_limits (contexto, saída). Sem linhas, a lista fica vazia
+  // e o sucessor volta ao seletor antigo.
+  let capacityEntries: CapacityEntry[] = [];
+  try {
+    const [agentRows, limits] = await Promise.all([
+      listAgents(ctx.supabase),
+      listProviderLimits(ctx.supabase),
+    ]);
+    capacityEntries = agentRows.map((a) => {
+      const limit = findProviderLimit(limits, a.providerKind, a.modelName, a.baseUrl);
+      return {
+        agentId: a.id,
+        providerKind: a.providerKind,
+        modelName: a.modelName,
+        baseUrl: a.baseUrl,
+        priceInPer1m: a.priceInPer1m,
+        priceOutPer1m: a.priceOutPer1m,
+        isEnabled: a.isEnabled,
+        contextWindowTokens: limit?.contextWindowTokens ?? null,
+        maxOutputTokens: limit?.maxOutputTokens ?? null,
+      };
+    });
+  } catch {
+    capacityEntries = [];
+  }
+
   const res = await runOnProject(projectId, async (state) => {
     const decision = decideHarness(state, {
       checkpointId,
@@ -85,6 +116,7 @@ export async function POST(req: NextRequest) {
         typeof body.inputResponsive === 'boolean' ? body.inputResponsive : undefined,
       inputDetail: typeof body.inputDetail === 'string' ? body.inputDetail : null,
       coverDataUrl: typeof body.coverDataUrl === 'string' ? body.coverDataUrl : null,
+      capacityEntries,
     });
     return NextResponse.json({
       state: decision.state,

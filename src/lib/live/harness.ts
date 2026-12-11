@@ -15,6 +15,10 @@
  */
 import { selectNextAvailableAgent, type AgentContext } from '@/lib/state-machine/task-state-machine';
 import { designateQualityNext } from '@/lib/live/failure-class';
+import {
+  selectQualitySuccessor,
+  type CapacityEntry,
+} from '@/lib/live/capacity-rank';
 import { LOOP_CRITERIA_RE } from '@/lib/harness/bundler';
 import type { StudioProjectState } from '@/lib/types';
 import type { EquipeTag } from '@/lib/chat/project';
@@ -33,6 +37,12 @@ export interface HarnessReportInput {
   inputResponsive?: boolean;
   inputDetail?: string | null;
   coverDataUrl?: string | null;
+  /**
+   * Entradas de capacidade (Fase 1, item 2), carregadas pela rota
+   * /api/harness de ai_agents + provider_limits. Ausente = sem dados:
+   * o sucessor volta ao seletor antigo (menor % do dia).
+   */
+  capacityEntries?: CapacityEntry[];
 }
 
 export interface HarnessDecision {
@@ -339,10 +349,17 @@ export function decideHarness(
   const contexts = contextsFromState(state);
   const blocked = attemptCount >= task.maxAttempts;
   const requireStrategyChange = !blocked && attemptCount >= 2;
+  // Fase 1, item 2: o sucessor da falha de qualidade repetida sobe por
+  // capacidade (a rota passa as entradas; sem elas, o seletor antigo).
   const successorCtx = blocked
     ? null
-    : (selectNextAvailableAgent(contexts, task.requiredCapabilities, checkpoint.agentId, new Date()) ??
-      selectNextAvailableAgent(contexts, task.requiredCapabilities, null, new Date()));
+    : selectQualitySuccessor(
+        contexts,
+        task.requiredCapabilities,
+        input.capacityEntries ?? [],
+        checkpoint.agentId,
+        new Date()
+      );
   const successor = successorCtx
     ? state.agents.find((a) => a.id === successorCtx.id)
     : null;
