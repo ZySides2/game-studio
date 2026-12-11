@@ -332,10 +332,22 @@ export function StudioDashboard({
         setBanner(data.message);
       }
       if (projectId) setChatRefresh((k) => k + 1);
+      // Confirma o estado salvo no servidor antes do teste: a resposta do
+      // turno pode se perder (ou chegar desatualizada) e, sem o estado
+      // certo, o sandbox fica sem pendingHarness e descarta os relatórios
+      // do harness em silêncio — a tarefa trava em "validating" para
+      // sempre (visto em 10/12/2026 na tarefa 10 do Snake teste). O reload
+      // é barato e o servidor é a fonte da verdade; se ele falhar, segue
+      // o estado da resposta do turno.
+      let effectiveState = data.state as StudioProjectState | undefined;
+      if (projectId) {
+        const fresh = await reloadFromServer();
+        if (fresh) effectiveState = fresh;
+      }
       // Turno live aprovado pelo agente: o harness testa no Preview.
       const hasValidating =
-        data.state &&
-        (data.state.tasks as { status?: string }[]).some((t) => t.status === 'validating');
+        effectiveState &&
+        (effectiveState.tasks as { status?: string }[]).some((t) => t.status === 'validating');
       if (hasValidating) {
         setActiveTab('preview');
         if (isAuto) {

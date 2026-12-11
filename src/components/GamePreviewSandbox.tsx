@@ -117,6 +117,7 @@ export function GamePreviewSandbox({ files, epoch, projectId, pendingHarness, ex
   onDoneRef.current = onHarnessDone;
   const sentForNonceRef = useRef<string | null>(null);
   const retryCountRef = useRef(0);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setReport(null);
@@ -127,7 +128,18 @@ export function GamePreviewSandbox({ files, epoch, projectId, pendingHarness, ex
     async function sendToServer(payload: HarnessReport) {
       const pending = pendingRef.current;
       const pid = projectIdRef.current;
-      if (!pending || !pid) return;
+      if (!pending || !pid) {
+        // O relatório chegou mas não há turno aguardando validação neste
+        // estado da página (ex.: a resposta do turno se perdeu e o
+        // pendingHarness está nulo). Descartar em silêncio travava a tarefa
+        // em "validating" para sempre (visto em 10/12/2026 na tarefa 10 do
+        // Snake teste) — registra para diagnosticar; o reload após o turno
+        // (StudioDashboard) repõe o pendingHarness e o próximo teste decide.
+        console.warn(
+          '[harness] relatório pronto mas sem turno aguardando validação — o estado da página pode estar desatualizado.'
+        );
+        return;
+      }
       if (sentForNonceRef.current === currentNonceRef.current) return;
       sentForNonceRef.current = currentNonceRef.current;
       setSending(true);
@@ -158,7 +170,20 @@ export function GamePreviewSandbox({ files, epoch, projectId, pendingHarness, ex
         }
         onDoneRef.current?.();
       } catch {
-        /* sem conexão com o servidor: a telemetria continua visível */
+        // Falha de rede ao enviar: antes, o relatório morria aqui e o nonce
+        // já marcado como enviado travava a tarefa (nunca haveria outro
+        // relatório para o mesmo nonce). Tenta de novo com um novo nonce
+        // (remonta o sandbox), no máximo 2 vezes.
+        if (retryCountRef.current < 2) {
+          retryCountRef.current += 1;
+          sentForNonceRef.current = null;
+          if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = setTimeout(() => setRunCounter((c) => c + 1), 1500);
+        } else {
+          console.warn(
+            '[harness] não consegui enviar o relatório do teste ao servidor. Toque em "Reiniciar & Testar" ou recarregue a página.'
+          );
+        }
       } finally {
         setSending(false);
       }
@@ -175,7 +200,10 @@ export function GamePreviewSandbox({ files, epoch, projectId, pendingHarness, ex
     }
 
     window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    };
   }, []);
 
   return (
