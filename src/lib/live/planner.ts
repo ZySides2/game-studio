@@ -17,6 +17,7 @@ import { getUserClient } from '@/lib/auth/server';
 import { runOnProject } from '@/lib/projects/store';
 import {
   attachTodayUsage,
+  applyCircuitBreaker,
   computeCostUsd,
   getAgentWithKey,
   listAgents,
@@ -497,6 +498,9 @@ export async function runPlannerFlow(
       status: 500,
     };
   }
+  // Disjuntor (Fase 1, item 3): antes de escolher, quem falhou 2x seguidas
+  // nos últimos 60 min ganha cooldown de 30 min e sai desta seleção.
+  agents = await applyCircuitBreaker(supabase, agents);
 
   const res = await runOnProject(projectId, async (state) => {
     // "Sim / aprovo / pode começar" não é um pedido novo: é a ordem de

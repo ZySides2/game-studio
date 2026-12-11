@@ -80,6 +80,10 @@ export async function POST(req: NextRequest) {
   // + provider_limits (contexto, saída). Sem linhas, a lista fica vazia
   // e o sucessor volta ao seletor antigo.
   let capacityEntries: CapacityEntry[] = [];
+  // Agentes indisponíveis no ai_agents fresco (Fase 1, item 3 — achado da
+  // auditoria): o estado é um snapshot do último turno; sem isso o bastão
+  // podia ir para um agente pausado/em cooldown depois do último turno.
+  let unavailableAgentIds: string[] = [];
   try {
     const [agentRows, limits] = await Promise.all([
       listAgents(ctx.supabase),
@@ -99,8 +103,17 @@ export async function POST(req: NextRequest) {
         maxOutputTokens: limit?.maxOutputTokens ?? null,
       };
     });
+    const nowMs = Date.now();
+    unavailableAgentIds = agentRows
+      .filter(
+        (a) =>
+          !a.isEnabled ||
+          (a.cooldownUntil !== null && new Date(a.cooldownUntil).getTime() > nowMs)
+      )
+      .map((a) => a.id);
   } catch {
     capacityEntries = [];
+    unavailableAgentIds = [];
   }
 
   const res = await runOnProject(projectId, async (state) => {
@@ -117,6 +130,7 @@ export async function POST(req: NextRequest) {
       inputDetail: typeof body.inputDetail === 'string' ? body.inputDetail : null,
       coverDataUrl: typeof body.coverDataUrl === 'string' ? body.coverDataUrl : null,
       capacityEntries,
+      unavailableAgentIds,
     });
     return NextResponse.json({
       state: decision.state,

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getUserClient } from '@/lib/auth/server';
 import { decryptApiKey, KeysSecretMissingError } from '@/lib/crypto/keys';
 import {
+  applyCircuitBreaker,
   computeCostUsd,
   getAgentWithKey,
   listAgents,
@@ -102,6 +103,9 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
+  // Disjuntor (Fase 1, item 3): antes de escolher, quem falhou 2x seguidas
+  // nos últimos 60 min ganha cooldown de 30 min e sai desta seleção.
+  agents = await applyCircuitBreaker(ctx.supabase, agents);
 
   // Escolhe quem responde: um agente específico ou "Todos" (rodízio, máx. 3).
   let responders = agents.filter((a) => a.isEnabled);

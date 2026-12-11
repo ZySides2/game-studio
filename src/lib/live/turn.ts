@@ -17,6 +17,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { selectNextAvailableAgent, type AgentContext } from '@/lib/state-machine/task-state-machine';
 import {
+  applyCircuitBreaker,
   attachTodayUsage,
   computeCostUsd,
   getAgentWithKey,
@@ -1244,7 +1245,8 @@ export interface RunLiveTurnInput {
  * Não lança: falhas do provedor viram passagem de bastão e mensagem.
  */
 export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResult> {
-  const { supabase, ownerId, state, agents, auto = false, assets = [] } = input;
+  const { supabase, ownerId, state, auto = false, assets = [] } = input;
+  let { agents } = input;
   const now = new Date();
   const nowIso = now.toISOString();
 
@@ -1282,6 +1284,9 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
   const lastDispatchedById = new Map(
     state.agents.map((a) => [a.id, a.lastDispatchedAt] as [string, string | null])
   );
+  // Disjuntor (Fase 1, item 3): antes de escolher, quem falhou 2x seguidas
+  // nos últimos 60 min ganha cooldown de 30 min e sai desta seleção.
+  agents = await applyCircuitBreaker(supabase, agents);
   const contexts = buildLiveAgentContexts(agents, lastDispatchedById);
   // Entradas de capacidade (Fase 1, item 2): carregadas sob demanda, só
   // quando uma falha de qualidade precisa escolher o sucessor — 1 consulta

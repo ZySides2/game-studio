@@ -43,6 +43,15 @@ export interface HarnessReportInput {
    * o sucessor volta ao seletor antigo (menor % do dia).
    */
   capacityEntries?: CapacityEntry[];
+  /**
+   * Agentes indisponíveis no ai_agents FRESCO (Fase 1, item 3): o estado
+   * do projeto é um snapshot do último turno — um agente pausado ou
+   * posto em cooldown depois disso ainda pareceria disponível aqui.
+   * A rota carrega ai_agents e passa os indisponíveis; sem eles, o
+   * bastão podia ir para um agente pausado (o turno seguinte corrigia,
+   * mas a Equipe dizia "X assume" e outro agente rodava de fato).
+   */
+  unavailableAgentIds?: string[];
 }
 
 export interface HarnessDecision {
@@ -59,10 +68,15 @@ export interface HarnessDecision {
 const INPUT_CRITERIA_RE = /input|tecla|teclado|arrow|seta|\bkey\b|wasd/i;
 const MAX_COVER_CHARS = 200_000;
 
-function contextsFromState(state: StudioProjectState): AgentContext[] {
+function contextsFromState(
+  state: StudioProjectState,
+  unavailableAgentIds: string[] = []
+): AgentContext[] {
   const now = new Date();
+  const unavailable = new Set(unavailableAgentIds);
   return state.agents
     .filter((a) => a.isEnabled)
+    .filter((a) => !unavailable.has(a.id))
     .map((a) => ({
       id: a.id,
       isEnabled: a.isEnabled,
@@ -346,7 +360,7 @@ export function decideHarness(
   // ainda não foi atualizado no estado, então `lastFailureDetail` não o
   // veria aqui).
   const attemptCount = task.attemptCount + 1;
-  const contexts = contextsFromState(state);
+  const contexts = contextsFromState(state, input.unavailableAgentIds ?? []);
   const blocked = attemptCount >= task.maxAttempts;
   const requireStrategyChange = !blocked && attemptCount >= 2;
   // Fase 1, item 2: o sucessor da falha de qualidade repetida sobe por

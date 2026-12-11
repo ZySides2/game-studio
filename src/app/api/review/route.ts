@@ -4,6 +4,7 @@ import { loadProject, runOnProject } from '@/lib/projects/store';
 import type { ProjectTask, StudioProjectState } from '@/lib/types';
 import { titlesSimilar } from '@/lib/live/title-keys';
 import {
+  applyCircuitBreaker,
   attachTodayUsage,
   computeCostUsd,
   getAgentWithKey,
@@ -231,6 +232,9 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
+  // Disjuntor (Fase 1, item 3): antes de escolher, quem falhou 2x seguidas
+  // nos últimos 60 min ganha cooldown de 30 min e sai desta seleção.
+  agents = await applyCircuitBreaker(ctx.supabase, agents);
   const reviewer = pickReviewer(agents, plannerAgentId);
   if (!reviewer) {
     return NextResponse.json({ ok: false, error: 'Nenhum outro agente disponível para revisar.' });

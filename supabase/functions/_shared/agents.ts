@@ -249,6 +249,79 @@ export async function deleteAgent(supabase: SupabaseClient, id: string): Promise
   if (error) throw new Error(error.message);
 }
 
+/**
+ * Disjuntor (Fase 1, item 3): agente com 2 falhas SEGUIDAS nos últimos
+ * 60 min fica fora da rotação por 30 min (`cooldown_until = agora + 30 min`).
+ * Roda no caminho de seleção, ANTES de escolher o agente — quem acabou de
+ * falhar duas vezes não é escolhido de novo nesta seleção. Falhas de teste
+ * manual de chave (`kind = 'teste'`) não contam: testar a chave não é o
+ * motor falhando. Nunca lança: se a consulta ou a gravação falhar, a
+ * seleção segue com os agentes como estavam. Já em cooldown, não estende:
+ * senão cada seleção adiaria a volta para sempre. A UI da aba APIs já
+ * mostra o chip "Em cooldown" + "Em cooldown até {hora}" a partir de
+ * `cooldown_until` — o disjuntor aparece ali sem nenhuma tela nova.
+ */
+export const CIRCUIT_BREAKER_WINDOW_MINUTES = 60;
+export const CIRCUIT_BREAKER_COOLDOWN_MINUTES = 30;
+
+/** Puro: os 2 últimos eventos (já dentro da janela) disparam o disjuntor? */
+export function shouldTripBreaker(lastTwoOk: boolean[]): boolean {
+  return lastTwoOk.length === 2 && lastTwoOk.every((ok) => ok === false);
+}
+
+export async function applyCircuitBreaker<T extends AgentPublic>(
+  supabase: SupabaseClient,
+  agents: T[]
+): Promise<T[]> {
+  const now = Date.now();
+  const windowStart = new Date(
+    now - CIRCUIT_BREAKER_WINDOW_MINUTES * 60 * 1000
+  ).toISOString();
+  let changed = false;
+  const next = await Promise.all(
+    agents.map(async (agent) => {
+      if (
+        agent.cooldownUntil !== null &&
+        new Date(agent.cooldownUntil).getTime() > now
+      ) {
+        return agent;
+      }
+      let lastTwo: boolean[];
+      try {
+        const { data, error } = await supabase
+          .from('usage_events')
+          .select('ok')
+          .eq('agent_id', agent.id)
+          .neq('kind', 'teste')
+          .gt('created_at', windowStart)
+          .order('created_at', { ascending: false })
+          .limit(2);
+        if (error || !Array.isArray(data)) return agent;
+        lastTwo = (data as Array<Record<string, unknown>>).map((r) => r.ok === true);
+      } catch {
+        return agent;
+      }
+      if (!shouldTripBreaker(lastTwo)) return agent;
+      const until = new Date(
+        now + CIRCUIT_BREAKER_COOLDOWN_MINUTES * 60 * 1000
+      ).toISOString();
+      try {
+        await updateAgent(supabase, agent.id, { cooldownUntil: until });
+      } catch {
+        // Sem o cooldown gravado o agente continuaria elegível no banco;
+        // mesmo assim marca na memória desta seleção para não escolhê-lo agora.
+      }
+      changed = true;
+      const updated = { ...agent, cooldownUntil: until };
+      if ('status' in updated) {
+        (updated as { status: unknown }).status = 'cooldown';
+      }
+      return updated;
+    })
+  );
+  return changed ? next : agents;
+}
+
 /** Custo em dólares com os preços informados pelo usuário; null quando não há preço. */
 export function computeCostUsd(
   inputTokens: number,

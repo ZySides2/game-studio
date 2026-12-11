@@ -18,6 +18,7 @@ import { loadProject, runOnProjectEdge } from '../_shared/projects.ts';
 import type { ProjectTask, StudioProjectState } from '../_shared/types.ts';
 import { titlesSimilar } from '../_shared/title-keys.ts';
 import {
+  applyCircuitBreaker,
   attachTodayUsage,
   computeCostUsd,
   getAgentWithKey,
@@ -231,6 +232,9 @@ Deno.serve(async (req) => {
       500,
     );
   }
+  // Disjuntor (Fase 1, item 3): antes de escolher, quem falhou 2x seguidas
+  // nos últimos 60 min ganha cooldown de 30 min e sai desta seleção.
+  agents = await applyCircuitBreaker(ctx.supabase, agents);
   const reviewer = pickReviewer(agents, plannerAgentId);
   if (!reviewer) {
     return json({ ok: false, error: 'Nenhum outro agente disponível para revisar.' });
