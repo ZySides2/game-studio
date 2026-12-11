@@ -255,14 +255,67 @@ export async function deleteAgent(supabase: SupabaseClient, id: string): Promise
  * Roda no caminho de seleção, ANTES de escolher o agente — quem acabou de
  * falhar duas vezes não é escolhido de novo nesta seleção. Falhas de teste
  * manual de chave (`kind = 'teste'`) não contam: testar a chave não é o
- * motor falhando. Nunca lança: se a consulta ou a gravação falhar, a
- * seleção segue com os agentes como estavam. Já em cooldown, não estende:
- * senão cada seleção adiaria a volta para sempre. A UI da aba APIs já
- * mostra o chip "Em cooldown" + "Em cooldown até {hora}" a partir de
+ * motor falhando. Falhas de taxa (rate limit) também não contam: o provedor
+ * já dá a elas o cooldown próprio via Retry-After (Fase 1, item 5) — um
+ * estouro de TPM que o provedor liberaria em ~60s não pode parar o jogo
+ * por 30 min. Nunca lança: se a consulta ou a gravação falhar, a seleção
+ * segue com os agentes como estavam. Já em cooldown, não estende: senão
+ * cada seleção adiaria a volta para sempre. A UI da aba APIs já mostra o
+ * chip "Em cooldown" + "Em cooldown até {hora}" a partir de
  * `cooldown_until` — o disjuntor aparece ali sem nenhuma tela nova.
  */
 export const CIRCUIT_BREAKER_WINDOW_MINUTES = 60;
 export const CIRCUIT_BREAKER_COOLDOWN_MINUTES = 30;
+
+/**
+ * Códigos de erro de taxa (rate limit). O provedor já dá a essas falhas
+ * o cooldown próprio via Retry-After (Fase 1, item 5, clamp [10,300]s):
+ * um estouro de TPM que o provedor liberaria em ~60s não pode parar o
+ * jogo por 30 min — por isso elas NÃO entram na contagem do disjuntor
+ * (provado 2026-12-11 03:11: após a rajada de rate_limits TPM 8000, os
+ * 3 agentes caíram em cooldown de 30 min e o jogo parou). '429' e
+ * 'provider_429' nunca foram gravados — o 429 vira 'rate_limit' em
+ * `errorCodeOf` — mas ficam aqui por defesa: se algum caminho gravar o
+ * código cru, ele também não conta.
+ */
+export const RATE_LIMIT_ERROR_CODES: ReadonlySet<string> = new Set([
+  'rate_limit',
+  'provider_413',
+  'provider_429',
+  '429',
+]);
+
+/** Puro: o código de erro é uma falha de taxa (já tem cooldown próprio)? */
+export function isRateLimitErrorCode(code: string | null | undefined): boolean {
+  return typeof code === 'string' && RATE_LIMIT_ERROR_CODES.has(code);
+}
+
+export interface BreakerEventRow {
+  ok: unknown;
+  error_code?: unknown;
+}
+
+/**
+ * Puro: dos eventos recentes (ordem decrescente, já dentro da janela),
+ * tira as falhas de taxa e devolve o `ok` dos 2 últimos contáveis.
+ * Falha com `error_code` nulo ou desconhecido CONTA (fail closed — só o
+ * código de taxa conhecido fica de fora). Uma falha de taxa entre duas
+ * de qualidade não quebra a sequência: ela não entra na contagem.
+ */
+export function countableLastTwo(events: BreakerEventRow[]): boolean[] {
+  const out: boolean[] = [];
+  for (const e of events) {
+    if (
+      e.ok === false &&
+      isRateLimitErrorCode(typeof e.error_code === 'string' ? e.error_code : null)
+    ) {
+      continue;
+    }
+    out.push(e.ok === true);
+    if (out.length === 2) break;
+  }
+  return out;
+}
 
 /** Puro: os 2 últimos eventos (já dentro da janela) disparam o disjuntor? */
 export function shouldTripBreaker(lastTwoOk: boolean[]): boolean {
@@ -290,14 +343,14 @@ export async function applyCircuitBreaker<T extends AgentPublic>(
       try {
         const { data, error } = await supabase
           .from('usage_events')
-          .select('ok')
+          .select('ok, error_code')
           .eq('agent_id', agent.id)
           .neq('kind', 'teste')
           .gt('created_at', windowStart)
           .order('created_at', { ascending: false })
-          .limit(2);
+          .limit(20);
         if (error || !Array.isArray(data)) return agent;
-        lastTwo = (data as Array<Record<string, unknown>>).map((r) => r.ok === true);
+        lastTwo = countableLastTwo(data as BreakerEventRow[]);
       } catch {
         return agent;
       }
