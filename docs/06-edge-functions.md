@@ -177,3 +177,7 @@ supabase functions list
 ## Atualização — Fase 1 "ESTABILIZAR O MOTOR" (11/12/2026)
 
 - `turno` v13 → v18, `planejar` v7 → v10, `papo` v4 → v6, `revisar` v8 → v11, `testar-chave` v4 → v5, todas ACTIVE. Novos módulos em `_shared/` (espelhos de `src/lib/live/` e `src/lib/agents/`): `failure-class.ts` (qualidade × indisponibilidade, retry do mesmo agente), `capacity-rank.ts` (escada de agentes gratuitos por capacidade), `agents.ts` ganhou `applyCircuitBreaker` (2 falhas/60min → cooldown 30min) e `recordUsageEvent` com `errorDetail` (coluna `error_detail`, migração 007). `adapters.ts` envia `reasoning_effort: 'low'` ao Groq quando `lowThinking` e `parseRetryAfter` agora lê segundos, data HTTP e `retry-after-ms` (exportado para o dashboard). `http.ts`: `json()` aceita headers extras (a `turno` passa `Retry-After` quando há `retryable`). Detalhes em `docs/05-roadmap-e-pendencias.md`.
+
+## Atualização — disjuntor + teto do planejador (11/12/2026)
+
+- `turno` v18 → v20, `planejar` v10 → v12, `papo` v6 → v7, `revisar` v11 → v12, `testar-chave` v5 (sem mudança), todas ACTIVE. Novo módulo `_shared/limits.ts` (espelho de `src/lib/limits/store.ts`): `loadProviderLimit` mudou de `turn.ts` para lá (turno importa de lá nos dois lados). `agents.ts` ganhou `countableLastTwo`/`isRateLimitErrorCode` (falhas de taxa fora da contagem do disjuntor). `planner.ts` ganhou `effectivePlanOutputCap` (teto de saída TPM-aware, como o do turno). Detalhes em `docs/05-roadmap-e-pendencias.md`.
