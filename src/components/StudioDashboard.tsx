@@ -228,13 +228,20 @@ export function StudioDashboard({
   }
 
   // --- Continuação automática (só em projeto salvo + modo live) ---
-  // O laço é client-side: turno → harness aprova → próximo turno sozinho,
+  // O laço é client-side: turno → harness decide → próximo turno sozinho,
   // até 8 turnos por sessão (o contador zera ao recarregar a página). O
   // laço começa de três jeitos: (1) início automático após um plano ou
   // uma aprovação no Pedidos (handleStartBuild), (2) botão "Começar a
   // construir" na aba Pedidos, (3) o botão manual "Executar Próximo
-  // Turno" seguido de uma aprovação do harness. Não há início automático
+  // Turno" seguido de uma decisão do harness. Não há início automático
   // ao carregar a página: abrir o jogo para olhar não dispara trabalho.
+  // O laço continua não só após APROVAÇÃO: após REPROVAÇÃO do harness
+  // (o bastão passa ao próximo agente) e após RESPOSTA INVÁLIDA com
+  // sucessor (o servidor marca continueWithSuccessor) ele também segue
+  // sozinho (segunda rodada, F7). Para só quando a tarefa trava
+  // (blocked_user, 3 tentativas), acabam as tarefas, bate o teto de 8,
+  // ou a usuária desliga o controle. Falha transitória do provedor usa
+  // o retry automático (retryable) em vez do bastão.
   // A preferência vive em localStorage por jogo (`auto-continue:<projectId>`);
   // sem escolha registrada, o padrão é LIGADO quando o jogo já tem ao
   // menos uma tarefa concluída (o primeiro turno já teve sucesso).
@@ -518,6 +525,26 @@ export function StudioDashboard({
           return;
         }
       }
+      // Resposta inválida com sucessor designado (o servidor marcou
+      // continueWithSuccessor): o laço continua sozinho — o próximo
+      // agente assume sem esperar toque manual (segunda rodada, F7).
+      // Sem sucessor ou com a tarefa bloqueada, o servidor não marca e
+      // o laço para abaixo; cada resposta inválida queima uma tentativa
+      // (máx. 3 por tarefa), então não há giro infinito.
+      const continueWithSuccessor =
+        (data as { continueWithSuccessor?: boolean }).continueWithSuccessor === true;
+      if (continueWithSuccessor && effectiveState && isAutoContinueOn(effectiveState)) {
+        if (autoTurnCountRef.current >= AUTO_CONTINUE_MAX) {
+          stopAutoLoop();
+          await postAutoPauseOnce();
+          setBanner(AUTO_PAUSE_MESSAGE);
+          return;
+        }
+        setBanner('Resposta inválida — o próximo agente assume sozinho.');
+        setWorkingNote('Resposta inválida — próximo agente assume…');
+        scheduleAutoTurn();
+        return;
+      }
       // Turno automático sem tarefa validando: fim das tarefas, nenhuma
       // elegível ou tarefa bloqueada — o laço para e o banner (data.message)
       // já explica o motivo.
@@ -587,21 +614,49 @@ export function StudioDashboard({
     setChatRefresh((k) => k + 1);
     if (!projectId || runtimeMode !== 'live' || !newState || !validatedTaskId) return;
     const task = newState.tasks.find((t) => t.id === validatedTaskId);
-    if (!task || task.status !== 'completed') {
-      // Teste reprovou (a tarefa voltou para assigned/pending) ou travou
-      // (blocked_user após 3 tentativas): o laço para; os detalhes da falha
-      // já estão na Equipe, gravados pelo servidor.
+    if (!task) {
       stopAutoLoop();
-      setBanner(
-        task?.status === 'blocked_user'
-          ? 'A tarefa travou após 3 tentativas — continuação automática pausada.'
-          : 'O teste reprovou o jogo — continuação automática pausada. Veja a Equipe.'
-      );
       return;
     }
     // Tarefa aprovada: o laço continua se o controle estiver ligado.
+    if (task.status === 'completed') {
+      if (!isAutoContinueOn(newState)) {
+        stopAutoLoop();
+        return;
+      }
+      if (autoTurnCountRef.current >= AUTO_CONTINUE_MAX) {
+        stopAutoLoop();
+        await postAutoPauseOnce();
+        setBanner(AUTO_PAUSE_MESSAGE);
+        return;
+      }
+      scheduleAutoTurn();
+      return;
+    }
+    // Tarefa travou (3 tentativas): o laço para; a usuária decide.
+    if (task.status === 'blocked_user') {
+      stopAutoLoop();
+      setBanner('A tarefa travou após 3 tentativas — continuação automática pausada.');
+      return;
+    }
+    // Teste ainda sem veredito (falha do harness com retry esgotado): a
+    // tarefa segue aguardando — o laço para e a usuária retesta no Preview.
+    if (task.status === 'validating') {
+      stopAutoLoop();
+      setBanner(
+        'O teste do navegador falhou (não foi o jogo). Toque em "Reiniciar & Testar" no Preview para testar de novo.'
+      );
+      return;
+    }
+    // Teste REPROVOU (a tarefa voltou para assigned/pending, com o bastão
+    // para o próximo agente): o laço continua sozinho — o próximo agente
+    // assume sem esperar toque manual (segunda rodada, F7). O teto de 3
+    // tentativas por tarefa e o de 8 turnos por sessão continuam valendo:
+    // a reprovação queima uma tentativa e, ao esgotar, a tarefa pausa
+    // (blocked_user) e o laço para como acima.
     if (!isAutoContinueOn(newState)) {
       stopAutoLoop();
+      setBanner('O teste reprovou o jogo — continuação automática pausada. Veja a Equipe.');
       return;
     }
     if (autoTurnCountRef.current >= AUTO_CONTINUE_MAX) {
@@ -610,6 +665,8 @@ export function StudioDashboard({
       setBanner(AUTO_PAUSE_MESSAGE);
       return;
     }
+    setBanner(`O teste reprovou “${task.title}” — o próximo agente assume sozinho.`);
+    setWorkingNote('Teste reprovou — próximo agente assume…');
     scheduleAutoTurn();
   }
 
@@ -759,7 +816,7 @@ export function StudioDashboard({
             {autoContinueAvailable && (
               <label
                 className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2.5 text-xs font-semibold text-ink hover:bg-elevated"
-                title="Quando ligado, após cada teste aprovado o próximo turno começa sozinho (máx. 8 por sessão)."
+                title="Quando ligado, o próximo turno começa sozinho após cada teste aprovado, reprovado (outro agente assume) ou resposta inválida — máx. 8 por sessão. Para quando a tarefa trava (3 tentativas) ou acabam as tarefas."
               >
                 <input
                   type="checkbox"

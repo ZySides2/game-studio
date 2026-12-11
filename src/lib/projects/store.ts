@@ -45,13 +45,21 @@ function toSummary(r: SummaryRow): ProjectSummary {
   const agents = (r.state?.agents ?? [])
     .filter((a) => a.tokensUsed > 0)
     .map((a) => ({ id: a.id, displayName: a.displayName, provider: a.provider }));
+  // O progresso é DERIVADO do estado (state.tasks), não das colunas:
+  // as colunas progress_done/progress_total só mudam no saveProject —
+  // uma edição direta do estado no banco (ex.: a reabertura da tarefa
+  // 13, 11/12/2026) deixava a home em 13/14 com o jogo em 12/14. Sem
+  // estado na linha (select antigo, sem migração 002), caem para as colunas.
+  const progress = r.state
+    ? progressOf(r.state)
+    : { progress_done: r.progress_done, progress_total: r.progress_total };
   return {
     id: r.id,
     title: r.title,
     prompt: r.prompt,
     status: r.status,
-    progressDone: r.progress_done,
-    progressTotal: r.progress_total,
+    progressDone: progress.progress_done,
+    progressTotal: progress.progress_total,
     updatedAt: r.updated_at,
     coverDataUrl: r.cover_data_url ?? null,
     agents,

@@ -125,5 +125,6 @@ Deno.serve(async (req) => {
     pedidos: res.pedidos,
     version: res.version,
     retryable: res.retryable ?? null,
+    continueWithSuccessor: (res.continueWithSuccessor as boolean | undefined) ?? false,
   });
 });

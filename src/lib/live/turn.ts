@@ -59,6 +59,8 @@ export interface LiveTurnResult {
   pedidos: string | null;
   /** Falha transitória do provedor: o cliente pode tentar de novo sozinho após retryAfterSeconds. */
   retryable?: { retryAfterSeconds: number } | null;
+  /** Resposta inválida com sucessor designado: o laço pode continuar sozinho (F7) — o próximo agente assume sem toque manual. */
+  continueWithSuccessor?: boolean;
 }
 
 /**
@@ -187,6 +189,37 @@ function findNextTask(state: StudioProjectState): ProjectTask | null {
   );
 }
 
+/**
+ * Erro exato do último teste reprovado da tarefa (segunda rodada, F1):
+ * o checkpoint mais recente com test_result executado e reprovado traz
+ * os logs do harness — ex.: "Uncaught TypeError: Cannot set properties
+ * of undefined (setting 'particles')". Sem ele, o modelo só via
+ * "Última falha: game_runtime" e não sabia O QUE corrigir — e fugia
+ * para o "sem mudança" (a tarefa 13 pausou em 3/3 assim, 00:32–00:34).
+ * Puro — testável.
+ */
+export function lastFailureDetail(
+  state: StudioProjectState,
+  task: ProjectTask
+): string | null {
+  const failed = state.checkpoints.find(
+    (c) =>
+      c.taskId === task.id &&
+      c.payload.test_result.executed === true &&
+      c.payload.test_result.passed === false
+  );
+  if (!failed) return null;
+  const tr = failed.payload.test_result;
+  const logs = Array.isArray(tr.logs) ? tr.logs : [];
+  const isErrorLine = (l: string) =>
+    /uncaught|typeerror|referenceerror|syntaxerror|rangeerror|veto|error/i.test(l);
+  const picked = logs.filter(isErrorLine).slice(0, 3);
+  const shown = picked.length > 0 ? picked : logs.slice(0, 2);
+  if (shown.length === 0) return null;
+  const detail = shown.join(' | ').slice(0, 600);
+  return `${tr.failure_source}: ${detail}`;
+}
+
 function predecessorNote(state: StudioProjectState, task: ProjectTask): string {
   const cps = state.checkpoints.filter((c) => c.taskId === task.id);
   const last = cps[0] ?? state.checkpoints[0];
@@ -198,6 +231,10 @@ function predecessorNote(state: StudioProjectState, task: ProjectTask): string {
   if (last.payload.risks.length > 0) parts.push(`Riscos conhecidos: ${last.payload.risks.join('; ')}`);
   if (task.lastFailureSource !== 'none') {
     parts.push(`Última falha: ${task.lastFailureSource} (tentativa ${task.attemptCount}/${task.maxAttempts})`);
+    // O erro EXATO chega ao modelo (não só a fonte): sem ele, o modelo
+    // não sabe o que corrigir e declara "sem mudança" para fugir do conserto.
+    const detail = lastFailureDetail(state, task);
+    if (detail) parts.push(`Erro exato do último teste: ${detail}`);
   }
   return parts.join('\n');
 }
@@ -609,13 +646,23 @@ export function buildTurnPrompt(
     })
     .filter((x): x is string => x !== null)
     .join('\n\n');
+  // "Sem mudança" com falha registrada é PROIBIDO (segunda rodada, F1):
+  // o jogo está quebrado e o modelo TEM que devolver edits que corrijam
+  // o erro exato — sem o bloco da falha, as IAs fugiam do conserto
+  // declarando "sem mudança" (tarefa 13, 00:32–00:34). Sem falha, vale a
+  // regra normal (evidência por critério, formato v3).
+  const hasKnownFailure = task.lastFailureSource !== 'none';
+  const failureDetail = hasKnownFailure ? lastFailureDetail(state, task) : null;
+  const noChangeBlock = hasKnownFailure
+    ? `- FALHA CONHECIDA — VOCÊ TEM QUE CONSERTAR: o último teste do jogo reprovou (${task.lastFailureSource}, tentativa ${task.attemptCount}/${task.maxAttempts})${failureDetail ? ` — erro exato: ${failureDetail}` : ''}. O jogo está QUEBRADO neste momento: "sem mudança" NÃO é aceito enquanto houver falha registrada — o validador rejeita. Devolva EDITS que corrijam o erro acima (o próximo teste no navegador vai confirmar o conserto). Se o erro for em outro arquivo, corrija lá — o mapa do projeto diz onde fica cada coisa.`
+    : `- Sem mudança: só vale quando os arquivos atuais JÁ cumprem todos os critérios e não há nada para mudar. Nesse caso devolva edits: [] E, em no_change_evidence, UMA entrada por critério de aceitação: {"criterion": "<copie o critério>", "file": "<arquivo que o cumpre>", "evidence": "<trecho EXATO e curto desse arquivo que prova o critério>"}. Sem evidência por critério, o turno é rejeitado. Nunca declare "sem mudança" se algum critério não está implementado — o próximo agente vai fazer o trabalho de verdade.`;
   const system = `Você é um agente de desenvolvimento de jogos HTML5 em uma equipe multi-IA. Escreva código real e jogável, sem placeholders. Regras duras: responda APENAS com JSON válido no formato {"checkpoint": {...}, "edits": [...]}; ES Modules nativos, sem bundler; index.html com canvas #game 800x500 e <script type="module" src="./src/main.js">; exponha o estado em window.__GAME_DEBUG__; zero erros de runtime.
 Os arquivos NÃO vão inteiros — você devolve EDITS (só o que muda), um por mudança:
 - create: {"path": "src/novo.js", "action": "create", "content": "<conteúdo COMPLETO do arquivo novo>"}.
 - update: {"path": "src/main.js", "action": "update", "anchor": "<trecho EXATO do arquivo atual, copiado de 'Arquivos relevantes'>", "replacement": "<texto novo que substitui o anchor>"}.
 - delete: {"path": "src/velho.js", "action": "delete"}.
 O anchor precisa existir EXATAMENTE UMA VEZ no arquivo — copie-o dos trechos mostrados, com linhas de contexto ao redor para ficar único; se aparecer mais de uma vez, o edit é ignorado. Nunca devolva o arquivo inteiro: devolva só os trechos que mudam. No máximo ${MAX_EDITS} edits por turno; cada texto (anchor, replacement, content) com no máximo ${MAX_EDIT_TEXT_CHARS} caracteres.
-- file_index: para cada arquivo que você criar ou alterar, inclua em file_index (dentro do checkpoint) uma entrada {"path": "src/novo.js", "summary": "1 frase: o que o arquivo faz", "symbols": ["ParticleSystem"], "dependencies": ["src/main.js"]} — o índice é o mapa que as outras IAs consultam antes de abrir qualquer arquivo; sem ele, elas procuram no lugar errado. Arquivos que você não tocou não precisam de entrada (o índice deles já existe).
+- file_index: para cada arquivo que você criar ou alterar, inclua em file_index (dentro do checkpoint) uma entrada {"path": "src/novo.js", "summary": "1 frase EM PORTUGUÊS BRASILEIRO: o que o arquivo faz", "symbols": ["ParticleSystem"], "dependencies": ["src/main.js"]} — o índice é o mapa que as outras IAs consultam antes de abrir qualquer arquivo; sem ele, elas procuram no lugar errado. Os resumos são sempre em português brasileiro — nunca em inglês. Arquivos que você não tocou não precisam de entrada (o índice deles já existe).
 Dentro de content, replacement e anchor, as quebras de linha são escritas como \\n (barra + n) no JSON — nunca escreva \\\\n (barra + barra + n), senão o arquivo chega com os caracteres literais e quebra. Use exatamente os nomes path, action, anchor, replacement, content — não use filename, code ou contents.
 O checkpoint segue o schema v2 e TODOS os campos abaixo são obrigatórios — não omita nenhum:
 - operation_id, task_id, agent_id, lease_epoch: copie exatamente os valores informados abaixo.
@@ -628,7 +675,7 @@ O checkpoint segue o schema v2 e TODOS os campos abaixo são obrigatórios — n
 - test_result: objeto com o resultado do seu teste; pode ser {} se você ainda não testou (o teste real roda no navegador depois).
 - risks: array com no máximo 3 strings (pode ser []).
 - instructions_for_successor: no mínimo 15 caracteres, concreta (módulo, função, contrato). Exemplo: "Se o loop travar, revise o requestAnimationFrame em src/main.js mantendo o canvas #game 800x500."
-- Sem mudança: só vale quando os arquivos atuais JÁ cumprem todos os critérios e não há nada para mudar. Nesse caso devolva edits: [] E, em no_change_evidence, UMA entrada por critério de aceitação: {"criterion": "<copie o critério>", "file": "<arquivo que o cumpre>", "evidence": "<trecho EXATO e curto desse arquivo que prova o critério>"}. Sem evidência por critério, o turno é rejeitado. Nunca declare "sem mudança" se algum critério não está implementado — o próximo agente vai fazer o trabalho de verdade.
+${noChangeBlock}
 - Assets enviados pela usuária: os arquivos listados abaixo em "Assets disponíveis" já existem no projeto, sob assets/. Para usar uma imagem no jogo, carregue com __assetUrl('assets/nome.png') ou referencie o caminho literal 'assets/nome.png' no código/HTML; nunca invente um caminho de asset que não esteja na lista. Carregue imagens com crossOrigin='anonymous'. PDFs são só referência (contexto) — não tente carregar no canvas.`;
   const user = [
     `operation_id: ${opId}`,
@@ -1064,6 +1111,18 @@ export function validateCheckpoint(
   const noChange = finalMods.length === 0;
   let noChangeEvidence: Array<{ criterion: string; file: string; evidence: string }> = [];
   if (noChange) {
+    // FALHA CONHECIDA (segunda rodada, F1): com erro registrado, "sem
+    // mudança" é PROIBIDO — o jogo está quebrado e o modelo tem que
+    // devolver edits que corrijam o erro. Foi assim que a tarefa 13
+    // pausou em 3/3 (00:32–00:34): dois turnos fugiram do conserto
+    // declarando "sem mudança" com o runtime quebrado. O prompt já não
+    // oferece o caminho; aqui é a segunda trava (o modelo pode ignorar
+    // o prompt, mas não o validador).
+    if (task.lastFailureSource !== 'none') {
+      return fail(
+        `Há uma falha registrada nesta tarefa (última falha: ${task.lastFailureSource}) — "sem mudança" não vale aqui: o jogo está quebrado e você precisa devolver edits que corrijam o erro. Faça o trabalho em vez de declarar sem mudança.`
+      );
+    }
     if (state.files.every((f) => f.isDeleted)) {
       return fail('Nenhum arquivo válido na resposta — nenhum edit aplicável e nenhum arquivo no projeto.');
     }
@@ -1519,6 +1578,10 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
       pedidos: blocked
         ? `A tarefa “${nextTask.title}” travou após ${nextTask.maxAttempts} tentativas (respostas inválidas). Me diga como quer seguir — posso tentar outra abordagem ou simplificar a tarefa.`
         : null,
+      // Resposta inválida com sucessor (F7): o laço continua sozinho —
+      // o próximo agente assume sem esperar toque manual. Bloqueada ou
+      // sem sucessor, não marca: o laço para e a usuária decide.
+      continueWithSuccessor: !blocked && successor !== null,
     };
   }
 
@@ -1633,7 +1696,15 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
     new Map(),
     now
   );
-  const taskNumber = state.tasks.filter((t) => t.status !== 'pending').length + 1;
+  // O número da tarefa é a posição dela na lista (sequenceOrder, 1-based):
+  // a fórmula antiga (não-pendentes + 1) derivava com o tempo — a tarefa
+  // 13 do Snake apareceu como "tarefa 15" na Equipe (00:28) enquanto a
+  // aba Tarefas mostra a 13ª da lista. sequenceOrder é o número canônico
+  // (o planejador numera 1, 2, 3… na criação); o índice é só o fallback.
+  const taskNumber =
+    typeof nextTask.sequenceOrder === 'number' && nextTask.sequenceOrder >= 1
+      ? nextTask.sequenceOrder
+      : state.tasks.findIndex((t) => t.id === nextTask.id) + 1;
   const nextState: StudioProjectState = {
     ...state,
     status: 'active',

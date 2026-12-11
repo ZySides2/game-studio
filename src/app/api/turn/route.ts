@@ -101,6 +101,7 @@ async function handleTurn(
         equipe: result.equipe,
         pedidos: result.pedidos,
         retryable: result.retryable ?? null,
+        continueWithSuccessor: result.continueWithSuccessor ?? false,
       });
     }
 
