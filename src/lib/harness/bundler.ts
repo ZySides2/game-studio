@@ -169,8 +169,15 @@ export function buildSandboxedPreviewHtml(
   // Só reescreve caminhos que existem no mapa — o resto fica como está.
   // (JS puro aqui: este trecho roda dentro do srcdoc; sem backreference —
   // escapes octais não são permitidos em template literals.)
+  // ATENÇÃO: este bootstrap é um template literal, e o literal "cozinha"
+  // os escapes — TODA barra invertida aqui precisa ser dobrada.
+  // Com uma só, \\/ vira / e \\s vira s no código gerado: o regex de
+  // assets virou /'assets/[^']+/ (SyntaxError — o bootstrap inteiro
+  // morria, o jogo nem carregava e o harness nunca devolvia veredito;
+  // foi o travamento de 2026-12-10) e o regex de import nunca casava
+  // (imports relativos não eram reescritos para blob URLs).
   function rewriteAssetRefs(code) {
-    return code.replace(/'assets\/[^']+'|"assets\/[^"]+"/g, function(m) {
+    return code.replace(/'assets\\/[^']+'|"assets\\/[^"]+"/g, function(m) {
       var quote = m.charAt(0);
       var path = m.slice(1, -1);
       var url = window.__ASSET_URLS__[path];
@@ -178,24 +185,46 @@ export function buildSandboxedPreviewHtml(
     });
   }
 
-  // Cria blobs em duas passadas para resolver imports relativos entre módulos
-  for (const [path, code] of Object.entries(rawModules)) {
-    const blob = new Blob([code], { type: 'application/javascript' });
-    blobUrls[path] = URL.createObjectURL(blob);
+  // Empacota os módulos em ordem topológica pelos imports relativos: um
+  // módulo só é empacotado depois dos módulos que ele importa, para a
+  // blob URL do importado já existir quando o código dele for reescrito.
+  // O desenho antigo (duas passadas + revoke) quebrava aqui: o código
+  // reescrito apontava para uma blob revogada e o módulo falhava ao
+  // carregar ("Not allowed to load local resource"). As blobs vivem com
+  // o documento do iframe — o documento é descartado a cada remontagem,
+  // então não há vazamento prático em não revogar.
+  function importTargets(code, basePath) {
+    const targets = [];
+    const re = /(import\\s+[\\s\\S]*?from\\s+['"])(\\.[^'"]+)(['"])/g;
+    let m;
+    while ((m = re.exec(code)) !== null) {
+      const t = resolveRelativePath(basePath, m[2]);
+      if (Object.prototype.hasOwnProperty.call(rawModules, t)) targets.push(t);
+    }
+    return targets;
   }
+  const ordered = [];
+  const visited = {};
+  function visit(path) {
+    if (visited[path]) return;
+    visited[path] = true;
+    const deps = importTargets(rawModules[path], path);
+    for (const dep of deps) visit(dep);
+    ordered.push(path);
+  }
+  for (const path of Object.keys(rawModules)) visit(path);
 
-  for (const [path, code] of Object.entries(rawModules)) {
-    const rewritten = rewriteAssetRefs(
-      code.replace(
-        /(import\s+[\s\S]*?from\s+['"])(\.[^'"]+)(['"])/g,
+  for (const path of ordered) {
+    const code = rewriteAssetRefs(
+      rawModules[path].replace(
+        /(import\\s+[\\s\\S]*?from\\s+['"])(\\.[^'"]+)(['"])/g,
         function (_, prefix, rel, suffix) {
           const target = resolveRelativePath(path, rel);
           return prefix + (blobUrls[target] || rel) + suffix;
         }
       )
     );
-    URL.revokeObjectURL(blobUrls[path]);
-    blobUrls[path] = URL.createObjectURL(new Blob([rewritten], { type: 'application/javascript' }));
+    blobUrls[path] = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
   }
 
   window.addEventListener('DOMContentLoaded', function() {
