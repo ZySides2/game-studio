@@ -400,8 +400,13 @@ async function callOpenAiCompatible(
   }
 
   if (res.status === 429) {
+    // O corpo do 429 pode trazer o limite ("Rate limit reached ...") —
+    // inclui um trecho na mensagem para o aprendizado de limites (turno)
+    // poder extrair o número; a tela mostra a mensagem curta.
+    const body429 = await readBodyText(res);
+    const detail429 = body429 ? ` ${body429.slice(0, 300)}` : '';
     throw new RateLimitError(
-      `Limite atingido no provedor (agente ${agent.displayName}).`,
+      `Limite atingido no provedor (agente ${agent.displayName}).${detail429}`,
       parseRetryAfter(res)
     );
   }

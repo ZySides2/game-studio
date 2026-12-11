@@ -124,5 +124,6 @@ Deno.serve(async (req) => {
     equipe: res.equipe,
     pedidos: res.pedidos,
     version: res.version,
+    retryable: res.retryable ?? null,
   });
 });

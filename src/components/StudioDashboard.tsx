@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { StudioProjectState } from '@/lib/types';
+import { StudioProjectState, type FileIndexEntry } from '@/lib/types';
 import { createInitialDemoState } from '@/lib/demo-seed';
 import { GamePreviewSandbox } from '@/components/GamePreviewSandbox';
 import { AssetsPanel } from '@/components/AssetsPanel';
@@ -37,6 +37,66 @@ interface StudioDashboardProps {
   runtimeMode?: 'demo' | 'live';
   /** true quando há ao menos um agente cadastrado em `ai_agents`. */
   hasAgents?: boolean;
+}
+
+/** Gerenciador de arquivos: o índice do jogo (o mapa compartilhado entre
+ * as IAs, a ZySide e o Aiden). Só visualização — quem atualiza o índice
+ * são as IAs, a cada turno (as entradas vêm no checkpoint e o servidor
+ * gera as que faltarem). */
+function FileIndexPanel({
+  files,
+  fileIndex,
+}: {
+  files: { path: string; currentVersion: number }[];
+  fileIndex: FileIndexEntry[];
+}) {
+  const byPath = new Map(fileIndex.map((e) => [e.path, e]));
+  const sorted = [...files].sort((a, b) => a.path.localeCompare(b.path));
+  return (
+    <div className="space-y-2 rounded-2xl border border-line bg-surface/80 p-3">
+      <h3 className="text-sm font-semibold text-ink">
+        Mapa do jogo ({sorted.length} arquivo{sorted.length === 1 ? '' : 's'})
+      </h3>
+      <p className="text-[11px] text-muted">
+        O índice que as IAs consultam antes de abrir qualquer arquivo — o
+        mesmo mapa para você, para elas e para o Aiden. Só visualização:
+        quem atualiza são as IAs, a cada turno.
+      </p>
+      {sorted.length === 0 ? (
+        <p className="rounded-lg border border-dashed border-line bg-base/60 p-3 text-xs text-muted">
+          Nenhum arquivo ainda. O mapa aparece quando as IAs começarem a
+          construir o jogo.
+        </p>
+      ) : (
+        <ul className="divide-y divide-line">
+          {sorted.map((f) => {
+            const entry = byPath.get(f.path);
+            return (
+              <li key={f.path} className="py-2 text-xs">
+                <div className="flex items-baseline gap-2">
+                  <span className="font-mono font-semibold text-ink">{f.path}</span>
+                  <span className="shrink-0 text-muted">v{f.currentVersion}</span>
+                </div>
+                <p className="mt-0.5 text-muted">
+                  {entry?.summary || '(sem resumo ainda — o próximo turno completa o índice)'}
+                </p>
+                {entry && entry.symbols.length > 0 && (
+                  <p className="mt-0.5 font-mono text-[11px] text-neon-cyan">
+                    {entry.symbols.join(', ')}
+                  </p>
+                )}
+                {entry && entry.dependencies.length > 0 && (
+                  <p className="mt-0.5 text-[11px] text-muted">
+                    usa: {entry.dependencies.join(', ')}
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
 }
 
 export function StudioDashboard({
@@ -89,6 +149,8 @@ export function StudioDashboard({
 
   // --- Assets do projeto (aba Arquivos; URLs assinadas de 1h) ---
   const [assets, setAssets] = useState<AssetItem[]>([]);
+  // --- Índice de arquivos do jogo (aba Arquivos; vem de GET /api/projects/[id]) ---
+  const [fileIndex, setFileIndex] = useState<FileIndexEntry[]>([]);
   const [downloading, setDownloading] = useState(false);
 
   async function fetchAssets(): Promise<AssetItem[]> {
@@ -158,6 +220,7 @@ export function StudioDashboard({
       const data = await res.json();
       if (data.state) {
         setState(data.state);
+        if (Array.isArray(data.fileIndex)) setFileIndex(data.fileIndex);
         return data.state as StudioProjectState;
       }
     }
@@ -181,6 +244,14 @@ export function StudioDashboard({
     'Pausa automática após 8 turnos — toque em Executar Próximo Turno para continuar.';
   const autoTurnCountRef = useRef(0);
   const autoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Retry automático de falha TRANSITÓRIA do provedor (429, 413, 5xx,
+  // timeout): o servidor marca a resposta com retryable.retryAfterSeconds.
+  // Máx. 2 retries por tarefa; só com a continuação ligada (chave mestra).
+  // Rejeição do harness e resposta inválida NÃO entram aqui (o servidor
+  // não marca retryable nesses casos; o bastão já cobre).
+  const AUTO_RETRY_MAX = 2;
+  const autoRetryRef = useRef<{ taskId: string; count: number } | null>(null);
+  const retryExhaustedPostedRef = useRef<Set<string>>(new Set());
   const autoPausePostedRef = useRef(false);
   const mountedRef = useRef(true);
   const loadingRef = useRef(false);
@@ -245,8 +316,46 @@ export function StudioDashboard({
     }
   }
 
+  /** A mensagem de retries esgotados vai para a Equipe uma única vez por tarefa. */
+  async function postRetryExhaustedOnce(taskId: string) {
+    if (!projectId || retryExhaustedPostedRef.current.has(taskId)) return;
+    retryExhaustedPostedRef.current.add(taskId);
+    try {
+      await fetch('/api/equipe', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          projectId,
+          content:
+            'O provedor continua recusando as chamadas após 2 tentativas automáticas — continuação automática pausada. Toque em Executar Próximo Turno para tentar de novo.',
+        }),
+      });
+      setChatRefresh((k) => k + 1);
+    } catch {
+      /* o banner já explica; a mensagem na Equipe é um extra */
+    }
+  }
+
+  /** Retry automático após falha transitória: agenda o próximo turno
+   * sozinho após retryAfterSeconds (máx. 2 por tarefa). Devolve true se
+   * agendou; false se os retries esgotaram (o chamador para o laço). */
+  function scheduleAutoRetry(taskId: string, retryAfterSeconds: number): boolean {
+    const prev =
+      autoRetryRef.current && autoRetryRef.current.taskId === taskId
+        ? autoRetryRef.current.count
+        : 0;
+    if (prev >= AUTO_RETRY_MAX) return false;
+    autoRetryRef.current = { taskId, count: prev + 1 };
+    setBanner(
+      `O provedor recusou a chamada (limite temporário). Tentando de novo sozinho em ${retryAfterSeconds}s — tentativa automática ${prev + 1} de ${AUTO_RETRY_MAX}.`
+    );
+    setWorkingNote(`Aguardando para tentar de novo… (${retryAfterSeconds}s)`);
+    scheduleAutoTurn(retryAfterSeconds * 1000);
+    return true;
+  }
+
   /** Agenda o próximo turno automático, re-checando tudo na hora do disparo. */
-  function scheduleAutoTurn() {
+  function scheduleAutoTurn(delayMs = AUTO_CONTINUE_DELAY_MS) {
     if (autoTimerRef.current) clearTimeout(autoTimerRef.current);
     autoTimerRef.current = setTimeout(() => {
       autoTimerRef.current = null;
@@ -256,7 +365,7 @@ export function StudioDashboard({
       if (loadingRef.current) return;
       if (stateRef.current.tasks.some((t) => t.status === 'validating')) return;
       void triggerTurn('run_next_turn', { auto: true });
-    }, AUTO_CONTINUE_DELAY_MS);
+    }, delayMs);
   }
 
   function handleAutoContinueToggle() {
@@ -288,6 +397,8 @@ export function StudioDashboard({
     if (loadingRef.current) return;
     loadingRef.current = true;
     const isAuto = opts?.auto === true;
+    // Turno manual: ciclo de retry novo (a usuária interveio).
+    if (!isAuto) autoRetryRef.current = null;
     // O teto de 8 conta turnos automáticos DISPARADOS (manual não conta).
     const turnNumber = isAuto ? autoTurnCountRef.current + 1 : 0;
     if (isAuto) {
@@ -314,6 +425,29 @@ export function StudioDashboard({
           });
       const data = await res.json();
       if (!res.ok) {
+        // Erro HTTP do turno (429/413/5xx da Edge/Vercel): transitório —
+        // tenta de novo sozinho se a continuação estiver ligada.
+        const transientSeconds =
+          res.status === 429 || res.status === 413
+            ? 60
+            : res.status >= 500 && res.status < 600
+              ? 15
+              : null;
+        const retryTask =
+          transientSeconds !== null
+            ? stateRef.current.tasks.find(
+                (t) => t.status === 'pending' || t.status === 'assigned'
+              )
+            : undefined;
+        if (transientSeconds !== null && retryTask && isAutoContinueOn(stateRef.current)) {
+          if (scheduleAutoRetry(retryTask.id, transientSeconds)) return;
+          if (isAuto) stopAutoLoop();
+          setBanner(
+            'O provedor continua recusando as chamadas após 2 tentativas automáticas. Toque em Executar Próximo Turno para tentar de novo.'
+          );
+          void postRetryExhaustedOnce(retryTask.id);
+          return;
+        }
         if (isAuto) {
           stopAutoLoop();
           setBanner(
@@ -349,6 +483,8 @@ export function StudioDashboard({
         effectiveState &&
         (effectiveState.tasks as { status?: string }[]).some((t) => t.status === 'validating');
       if (hasValidating) {
+        // Progresso: a tarefa foi para o teste — o ciclo de retry zera.
+        autoRetryRef.current = null;
         setActiveTab('preview');
         if (isAuto) {
           setWorkingNote(
@@ -357,11 +493,53 @@ export function StudioDashboard({
         }
         return;
       }
+      // Falha transitória do provedor (o servidor marcou retryable):
+      // tenta de novo sozinho se a continuação estiver ligada. Rejeição
+      // do harness e resposta inválida não marcam retryable.
+      const retryable = (data as { retryable?: { retryAfterSeconds?: number } | null })
+        .retryable;
+      const retryAfter = retryable?.retryAfterSeconds;
+      if (
+        typeof retryAfter === 'number' &&
+        retryAfter > 0 &&
+        effectiveState &&
+        isAutoContinueOn(effectiveState)
+      ) {
+        const retryTask =
+          effectiveState.tasks.find((t) => t.status === 'assigned') ??
+          effectiveState.tasks.find((t) => t.status === 'pending');
+        if (retryTask) {
+          if (scheduleAutoRetry(retryTask.id, retryAfter)) return;
+          if (isAuto) stopAutoLoop();
+          setBanner(
+            'O provedor continua recusando as chamadas após 2 tentativas automáticas. Toque em Executar Próximo Turno para tentar de novo.'
+          );
+          void postRetryExhaustedOnce(retryTask.id);
+          return;
+        }
+      }
       // Turno automático sem tarefa validando: fim das tarefas, nenhuma
       // elegível ou tarefa bloqueada — o laço para e o banner (data.message)
       // já explica o motivo.
       if (isAuto) {
         stopAutoLoop();
+      }
+    } catch (error) {
+      // Falha de rede ao chamar o turno (o fetch nem voltou): trata como
+      // transitória e tenta de novo sozinho se a continuação estiver ligada.
+      const retryTask = stateRef.current.tasks.find(
+        (t) => t.status === 'pending' || t.status === 'assigned'
+      );
+      const noValidating = !stateRef.current.tasks.some((t) => t.status === 'validating');
+      if (retryTask && noValidating && isAutoContinueOn(stateRef.current) && error instanceof TypeError) {
+        if (!scheduleAutoRetry(retryTask.id, 30)) {
+          setBanner(
+            'A rede continua falhando após 2 tentativas automáticas. Toque em Executar Próximo Turno para tentar de novo.'
+          );
+          void postRetryExhaustedOnce(retryTask.id);
+        }
+      } else {
+        setBanner('Falha de rede ao chamar o turno. Toque em Executar Próximo Turno para tentar de novo.');
       }
     } finally {
       loadingRef.current = false;
@@ -783,6 +961,7 @@ export function StudioDashboard({
                 onChanged={() => void fetchAssets()}
               />
             )}
+            <FileIndexPanel files={visibleFiles} fileIndex={fileIndex} />
             <div className="flex flex-wrap gap-1.5">
               {visibleFiles.map((file) => (
                 <button

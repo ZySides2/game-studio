@@ -5,9 +5,11 @@
  * ambiente, nunca os agentes do estado do projeto). Escolhe a tarefa
  * elegível e o agente (menor % do orçamento do dia, desempate por quem
  * trabalhou há mais tempo), chama o modelo exigindo JSON com checkpoint
- * v2 + arquivos INTEIROS, valida por schema, confere `from_version`,
- * aplica, grava checkpoint e eventos, e deixa a tarefa em `validating`
- * para o harness do navegador aprovar.
+ * v2 + EDITS por anchor (formato v3, 11/12/2026 — nunca arquivos
+ * inteiros) + entradas do índice de arquivos, valida por schema,
+ * aplica os edits, sincroniza o índice (project_file_index), grava
+ * checkpoint e eventos, e deixa a tarefa em `validating` para o
+ * harness do navegador aprovar.
  *
  * 429 grava `cooldown_until` e passa o bastão; outra falha do provedor
  * ou resposta inválida também passa o bastão quando há sucessor.
@@ -34,7 +36,9 @@ import {
 import type {
   AgentInfo,
   CheckpointRecord,
+  FileIndexEntry,
   ProjectTask,
+  ProviderLimit,
   StudioProjectState,
 } from '@/lib/types';
 import type { EquipeTag } from '@/lib/chat/project';
@@ -53,26 +57,34 @@ export interface LiveTurnResult {
   message: string;
   equipe: EquipeOut[];
   pedidos: string | null;
+  /** Falha transitória do provedor: o cliente pode tentar de novo sozinho após retryAfterSeconds. */
+  retryable?: { retryAfterSeconds: number } | null;
 }
 
 /**
- * Teto de saída do turno (16384 desde 10/12/2026; era 6144). O teto cobre
- * raciocínio + JSON juntos: os modelos Groq gpt-oss pensam antes de responder
- * e o pensamento conta nos tokens de saída (docs da Groq: o raciocínio é
- * "part of the token output" e max_completion_tokens limita raciocínio +
- * resposta). Com 6144, o jogo cresceu até o JSON (main.js inteiro + arquivo
- * novo + checkpoint, ~3,5 mil tokens) mais o raciocínio não caber mais: o
- * provedor cortava a geração no meio do JSON e devolvia HTTP 400
- * json_validate_failed (tarefa 13, os dois Groq — o 20b com failed_generation
- * vazio, o 120b com o checkpoint parcial). A geração real fica em ~6-7 mil
- * tokens, abaixo do TPM gratuito da Groq (8 mil/min). Se voltar a falhar por
- * teto, o próximo passo é reasoning_effort 'low' no adapter (ver docs/05).
+ * Teto de saída do turno (8192 desde 11/12/2026; era 16384, antes 6144).
+ * O teto cobre raciocínio + JSON juntos: os modelos Groq gpt-oss pensam
+ * antes de responder e o pensamento conta nos tokens de saída. Com 6144,
+ * o jogo cresceu até o JSON (arquivos inteiros + checkpoint) não caber
+ * mais; com 16384, a requisição estourou o TPM gratuito da Groq (8 mil/min
+ * — HTTP 413 com 8172 tokens pedidos). A saída do redesenho por patches
+ * (11/12/2026) é outra: o modelo devolve só as MUDANÇAS (edits por
+ * anchor), então a resposta escala com a mudança, não com o jogo — 8192
+ * dá folga para pensar + checkpoint + edits e mantém o pedido dentro do
+ * TPM. Se voltar a falhar por teto, o próximo passo é reasoning_effort
+ * 'low' no adapter (ver docs/05).
  */
-const MAX_TURN_OUTPUT_TOKENS = 16384;
-const MAX_PROMPT_FILES_CHARS = 40000;
-const MAX_FILE_CONTENT_CHARS = 12000;
-const MAX_MODIFIED_FILES = 6;
-const MAX_FILE_CONTENT_TOTAL = 60000;
+const MAX_TURN_OUTPUT_TOKENS = 8192;
+/** Orçamento total de caracteres de arquivos no prompt do turno. */
+const MAX_PROMPT_FILES_CHARS = 12000;
+/** Teto de caracteres por arquivo relevante incluído no prompt. */
+const MAX_RELEVANT_FILE_CHARS = 8000;
+/** Máximo de edits por turno (a resposta depende da mudança, não do jogo). */
+const MAX_EDITS = 8;
+/** Teto de caracteres por texto de edit (anchor, replacement ou content). */
+const MAX_EDIT_TEXT_CHARS = 8000;
+/** Teto da soma dos textos de todos os edits do turno. */
+const MAX_EDIT_TEXT_TOTAL = 20000;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -190,41 +202,433 @@ function predecessorNote(state: StudioProjectState, task: ProjectTask): string {
   return parts.join('\n');
 }
 
-function buildTurnPrompt(
+/** Extrai nomes de nível superior (funções, classes, consts exportadas) de um arquivo JS para o mapa do projeto. */
+function fileSymbols(content: string): string[] {
+  const names = new Set<string>();
+  const re = /(?:export\s+(?:default\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][\w$]*)|(?:^|\n)\s*(?:function|class)\s+([A-Za-z_$][\w$]*)|export\s*\{\s*([^}]+)\})/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(content)) !== null) {
+    const n = m[1] ?? m[2];
+    if (n) names.add(n);
+    if (m[3]) {
+      for (const part of m[3].split(',')) {
+        const name = part.trim().split(/\s+as\s+/).pop()?.trim();
+        if (name) names.add(name);
+      }
+    }
+    if (names.size >= 20) break;
+  }
+  return [...names];
+}
+
+/**
+ * Mapa compacto do projeto: path, versão, tamanho e — quando o índice
+ * tem a entrada — o resumo, os símbolos e as dependências. O índice
+ * (tabela project_file_index) é o mapa COMPARTILHADO: as IAs consultam
+ * ele primeiro e só abrem os arquivos que precisam; a ZySide vê o mesmo
+ * mapa no gerenciador de arquivos. Sem entrada no índice, cai para os
+ * símbolos extraídos do conteúdo (o mapa nunca fica vazio).
+ */
+function buildProjectMap(
+  state: StudioProjectState,
+  fileIndex: Map<string, FileIndexEntry>
+): string {
+  return state.files
+    .filter((f) => !f.isDeleted)
+    .map((f) => {
+      const entry = fileIndex.get(f.path);
+      const symbols =
+        entry && entry.symbols.length > 0
+          ? entry.symbols
+          : f.path.endsWith('.js')
+            ? fileSymbols(f.content)
+            : [];
+      const sym = symbols.length > 0 ? ` — ${symbols.join(', ')}` : '';
+      const summary = entry?.summary ? `: ${entry.summary}` : '';
+      const deps =
+        entry && entry.dependencies.length > 0
+          ? ` (usa: ${entry.dependencies.join(', ')})`
+          : '';
+      return `- ${f.path} (v${f.currentVersion}, ${f.content.length} caracteres)${summary}${sym}${deps}`;
+    })
+    .join('\n');
+}
+
+/** Dependências de um arquivo JS: os módulos relativos que ele importa. */
+export function fileDependencies(content: string, filePath: string): string[] {
+  const dir = filePath.includes('/') ? filePath.slice(0, filePath.lastIndexOf('/')) : '';
+  const out: string[] = [];
+  const re = /(?:from\s+['"]([^'"]+)['"]|import\s+['"]([^'"]+)['"])/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(content)) !== null) {
+    const spec = m[1] ?? m[2] ?? '';
+    if (!spec.startsWith('.')) continue;
+    const parts = (dir ? `${dir}/${spec}` : spec).split('/');
+    const resolved: string[] = [];
+    for (const part of parts) {
+      if (part === '.' || part === '') continue;
+      if (part === '..') resolved.pop();
+      else resolved.push(part);
+    }
+    const joined = resolved.join('/');
+    if (joined && !out.includes(joined)) out.push(joined);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+/**
+ * Entrada de índice gerada pelo servidor quando o modelo não descreveu o
+ * arquivo que mudou (rede de segurança — o índice nunca fica desatualizado:
+ * todo arquivo do jogo tem entrada, nem que seja automática). O resumo
+ * automático diz que é automático para ninguém confundir com descrição
+ * da IA.
+ */
+export function autoIndexEntry(path: string, content: string): FileIndexEntry {
+  return {
+    path,
+    summary: '(resumo automático — a IA não descreveu este arquivo neste turno)',
+    symbols: path.endsWith('.js') ? fileSymbols(content) : [],
+    dependencies: path.endsWith('.js') ? fileDependencies(content, path) : [],
+  };
+}
+
+/**
+ * Lê o índice de arquivos do jogo (tabela project_file_index). Defensivo:
+ * qualquer erro (tabela ainda sem migração, RLS, rede) devolve o mapa
+ * vazio e o turno segue com o mapa gerado do conteúdo — o turno nunca
+ * quebra por causa do índice.
+ */
+async function loadFileIndex(
+  supabase: SupabaseClient,
+  projectId: string
+): Promise<Map<string, FileIndexEntry>> {
+  const out = new Map<string, FileIndexEntry>();
+  try {
+    const { data, error } = await supabase
+      .from('project_file_index')
+      .select('path,summary,symbols,dependencies')
+      .eq('project_id', projectId);
+    if (error || !Array.isArray(data)) return out;
+    for (const row of data as Array<Record<string, unknown>>) {
+      if (typeof row.path !== 'string' || !row.path) continue;
+      out.set(row.path, {
+        path: row.path,
+        summary: typeof row.summary === 'string' ? row.summary : '',
+        symbols: Array.isArray(row.symbols)
+          ? row.symbols.filter((x): x is string => typeof x === 'string')
+          : [],
+        dependencies: Array.isArray(row.dependencies)
+          ? row.dependencies.filter((x): x is string => typeof x === 'string')
+          : [],
+      });
+    }
+  } catch {
+    /* índice indisponível: o mapa gerado do conteúdo cobre */
+  }
+  return out;
+}
+
+/**
+ * Sincroniza a tabela project_file_index com os arquivos após o turno:
+ * upsert das entradas dos arquivos mudados (as do modelo, ou as
+ * automáticas quando ele não descreveu) + upsert das entradas que
+ * faltavam para arquivos que já existiam (auto-cura: o índice cobre
+ * todo arquivo do jogo depois de qualquer turno) + delete das linhas
+ * dos arquivos apagados. Lança se a escrita falhar — o turno falha
+ * junto (sem salvar o estado e sem queimar tentativa): um índice
+ * desatualizado faria as IAs procurarem no lugar errado.
+ */
+async function syncFileIndex(
+  supabase: SupabaseClient,
+  ownerId: string,
+  projectId: string,
+  indexBefore: Map<string, FileIndexEntry>,
+  finalFiles: Array<{ path: string; content: string; isDeleted: boolean }>,
+  modelEntries: FileIndexEntry[]
+): Promise<void> {
+  const modelByPath = new Map(modelEntries.map((e) => [e.path, e]));
+  const desired: FileIndexEntry[] = [];
+  for (const f of finalFiles) {
+    if (f.isDeleted) continue;
+    const entry =
+      modelByPath.get(f.path) ?? indexBefore.get(f.path) ?? autoIndexEntry(f.path, f.content);
+    desired.push(entry);
+  }
+  const same = (a: FileIndexEntry, b: FileIndexEntry): boolean =>
+    a.summary === b.summary &&
+    a.symbols.join('|') === b.symbols.join('|') &&
+    a.dependencies.join('|') === b.dependencies.join('|');
+  const toUpsert = desired.filter((e) => {
+    const before = indexBefore.get(e.path);
+    return !before || !same(before, e);
+  });
+  if (toUpsert.length > 0) {
+    const { error } = await supabase.from('project_file_index').upsert(
+      toUpsert.map((e) => ({
+        owner_id: ownerId,
+        project_id: projectId,
+        path: e.path,
+        summary: e.summary,
+        symbols: e.symbols,
+        dependencies: e.dependencies,
+        updated_at: new Date().toISOString(),
+      })),
+      { onConflict: 'project_id,path' }
+    );
+    if (error) throw new Error(`Não consegui atualizar o índice de arquivos: ${error.message}`);
+  }
+  const deletedPaths = finalFiles.filter((f) => f.isDeleted).map((f) => f.path);
+  if (deletedPaths.length > 0) {
+    const { error } = await supabase
+      .from('project_file_index')
+      .delete()
+      .eq('project_id', projectId)
+      .in('path', deletedPaths);
+    if (error) throw new Error(`Não consegui atualizar o índice de arquivos: ${error.message}`);
+  }
+}
+
+/**
+ * Limites reais, não números fictícios (Parte E, 11/12/2026): o "limite
+ * diário" do /apis é digitado à mão e não reflete o muro do provedor —
+ * ninguém sabia o TPM de verdade até bater no 413 da tarefa 14. A
+ * tabela provider_limits guarda só valores VERIFICADOS (doc oficial ou
+ * erro real); NULL = desconhecido, nunca inventado.
+ */
+
+/** Extrai limites do texto de erro do provedor (ex.: "TPM: Limit 8000"). Puro — testável. */
+export function parseLimitFromError(message: string): { tpmLimit?: number; rpmLimit?: number } {
+  const out: { tpmLimit?: number; rpmLimit?: number } = {};
+  const tpmPatterns = [
+    /TPM[^0-9]{0,10}Limit[^0-9]{0,5}(\d+)/i,
+    /Limit[^0-9]{0,20}(\d+)[^0-9]{0,40}tokens per minute/i,
+  ];
+  for (const re of tpmPatterns) {
+    const m = message.match(re);
+    if (m) {
+      const v = Number.parseInt(m[1]!, 10);
+      if (Number.isFinite(v) && v >= 100 && v <= 10000000) out.tpmLimit = v;
+      break;
+    }
+  }
+  const rpmPatterns = [
+    /RPM[^0-9]{0,10}Limit[^0-9]{0,5}(\d+)/i,
+    /Limit[^0-9]{0,20}(\d+)[^0-9]{0,40}requests per minute/i,
+  ];
+  for (const re of rpmPatterns) {
+    const m = message.match(re);
+    if (m) {
+      const v = Number.parseInt(m[1]!, 10);
+      if (Number.isFinite(v) && v >= 1 && v <= 100000) out.rpmLimit = v;
+      break;
+    }
+  }
+  return out;
+}
+
+function toProviderLimit(row: Record<string, unknown>): ProviderLimit {
+  const num = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isFinite(v) ? v : null;
+  return {
+    providerKind: typeof row.provider_kind === 'string' ? row.provider_kind : '',
+    modelName: typeof row.model_name === 'string' ? row.model_name : '',
+    baseUrl: typeof row.base_url === 'string' ? row.base_url : '',
+    contextWindowTokens: num(row.context_window_tokens),
+    maxOutputTokens: num(row.max_output_tokens),
+    tpmLimit: num(row.tpm_limit),
+    rpmLimit: num(row.rpm_limit),
+    rpdLimit: num(row.rpd_limit),
+    tpdLimit: num(row.tpd_limit),
+    source: row.source === 'learned' ? 'learned' : 'documented',
+    sourceDetail: typeof row.source_detail === 'string' ? row.source_detail : null,
+    learnedAt: typeof row.learned_at === 'string' ? row.learned_at : null,
+  };
+}
+
+/**
+ * Limite conhecido do modelo (tabela provider_limits): casa exata por
+ * (provider, modelo, baseUrl) e, sem ela, a genérica (baseUrl ''). Sem
+ * linha ou sem tabela, devolve null — o turno segue com os tetos padrão.
+ */
+export async function loadProviderLimit(
+  supabase: SupabaseClient,
+  providerKind: string,
+  modelName: string,
+  baseUrl: string | null
+): Promise<ProviderLimit | null> {
+  try {
+    const { data, error } = await supabase
+      .from('provider_limits')
+      .select('*')
+      .eq('provider_kind', providerKind)
+      .eq('model_name', modelName);
+    if (error || !Array.isArray(data)) return null;
+    const rows = (data as Array<Record<string, unknown>>).map(toProviderLimit);
+    const base = baseUrl ?? '';
+    return (
+      rows.find((r) => r.baseUrl === base) ??
+      rows.find((r) => r.baseUrl === '') ??
+      null
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * O erro vira conhecimento: quando o provedor devolve 413/429 informando
+ * o limite, grava/atualiza provider_limits e o próximo turno já respeita.
+ * O muro real é o MENOR valor: um limite aprendido menor que o
+ * documentado (ex.: teto da conta) rebaixa o efetivo e fica registrado
+ * no source_detail; um aprendido maior nunca sobe o documentado. Nunca
+ * lança — o aprendizado não pode quebrar o turno.
+ */
+export async function learnProviderLimit(
+  supabase: SupabaseClient,
+  providerKind: string,
+  modelName: string,
+  baseUrl: string | null,
+  errorMessage: string
+): Promise<void> {
+  const parsed = parseLimitFromError(errorMessage);
+  if (parsed.tpmLimit === undefined && parsed.rpmLimit === undefined) return;
+  try {
+    const base = baseUrl ?? '';
+    const existing = await loadProviderLimit(supabase, providerKind, modelName, base);
+    const now = new Date().toISOString();
+    if (!existing) {
+      const { error } = await supabase.from('provider_limits').insert({
+        provider_kind: providerKind,
+        model_name: modelName,
+        base_url: base,
+        tpm_limit: parsed.tpmLimit ?? null,
+        rpm_limit: parsed.rpmLimit ?? null,
+        source: 'learned',
+        source_detail: `Aprendido do erro do provedor em ${now.slice(0, 10)}: ${errorMessage.slice(0, 200)}`,
+        learned_at: now,
+      });
+      if (error) throw new Error(error.message);
+      return;
+    }
+    // Só o menor vale: o muro é o teto da conta, não o da doc.
+    const nextTpm =
+      parsed.tpmLimit !== undefined
+        ? existing.tpmLimit !== null
+          ? Math.min(existing.tpmLimit, parsed.tpmLimit)
+          : parsed.tpmLimit
+        : existing.tpmLimit;
+    const nextRpm =
+      parsed.rpmLimit !== undefined
+        ? existing.rpmLimit !== null
+          ? Math.min(existing.rpmLimit, parsed.rpmLimit)
+          : parsed.rpmLimit
+        : existing.rpmLimit;
+    if (nextTpm === existing.tpmLimit && nextRpm === existing.rpmLimit) return;
+    const detail =
+      existing.source === 'documented'
+        ? `Limite da conta menor que o documentado (doc: TPM ${existing.tpmLimit ?? '?'}, RPM ${existing.rpmLimit ?? '?'}). Aprendido do erro em ${now.slice(0, 10)}: ${errorMessage.slice(0, 160)}`
+        : `Atualizado do erro do provedor em ${now.slice(0, 10)}: ${errorMessage.slice(0, 160)}`;
+    const { error } = await supabase
+      .from('provider_limits')
+      .update({
+        tpm_limit: nextTpm,
+        rpm_limit: nextRpm,
+        source: 'learned',
+        source_detail: detail,
+        learned_at: now,
+        updated_at: now,
+      })
+      .eq('provider_kind', providerKind)
+      .eq('model_name', modelName)
+      .eq('base_url', existing.baseUrl);
+    if (error) throw new Error(error.message);
+  } catch {
+    /* aprendizado é extra; nunca quebra o turno */
+  }
+}
+
+/**
+ * Teto de saída efetivo do turno: o pedido + o teto de saída + margem
+ * cabem no TPM conhecido do modelo, para não bater no muro do provedor.
+ * Sem TPM conhecido, vale o teto padrão. O piso de 2048 garante espaço
+ * para o modelo pensar + responder; com um prompt gigante, o pedido
+ * ainda pode estourar o TPM — aí o retry automático (Parte D) e o
+ * aprendizado cobrem. Puro — testável.
+ */
+export function effectiveOutputCap(promptTokens: number, limit: ProviderLimit | null): number {
+  let cap = MAX_TURN_OUTPUT_TOKENS;
+  if (limit?.maxOutputTokens) cap = Math.min(cap, limit.maxOutputTokens);
+  if (limit?.tpmLimit) {
+    const byTpm = limit.tpmLimit - promptTokens - 500;
+    cap = Math.min(cap, Math.max(2048, byTpm));
+  }
+  return cap;
+}
+
+function selectRelevantFiles(state: StudioProjectState, task: ProjectTask): string[] {
+  const wanted = new Set<string>();
+  for (const key of Object.keys(task.interfaceContract)) {
+    if (typeof key === 'string' && key.trim().length > 0) wanted.add(key.trim());
+  }
+  wanted.add('src/main.js');
+  wanted.add('index.html');
+  const lastCp = state.checkpoints.find((c) => c.taskId === task.id);
+  if (lastCp) {
+    for (const m of lastCp.payload.modified_files) wanted.add(m.path);
+  }
+  return [...wanted].filter((p) => {
+    const f = state.files.find((x) => x.path === p);
+    return !!f && !f.isDeleted;
+  });
+}
+
+export function buildTurnPrompt(
   state: StudioProjectState,
   task: ProjectTask,
   opId: string,
   agentId: string,
   nextEpoch: number,
-  assets: AssetSummary[] = []
+  assets: AssetSummary[] = [],
+  fileIndex: Map<string, FileIndexEntry> = new Map()
 ): { system: string; user: string } {
+  const relevantPaths = selectRelevantFiles(state, task);
   let totalChars = 0;
-  const filesText = state.files
-    .filter((f) => !f.isDeleted)
-    .map((f) => {
+  const relevantText = relevantPaths
+    .map((p) => {
+      const f = state.files.find((x) => x.path === p)!;
       const remaining = MAX_PROMPT_FILES_CHARS - totalChars;
+      if (remaining <= 0) return null;
+      const cap = Math.min(MAX_RELEVANT_FILE_CHARS, remaining);
       const content =
-        f.content.length > MAX_FILE_CONTENT_CHARS || f.content.length > remaining
-          ? `${f.content.slice(0, Math.max(0, Math.min(MAX_FILE_CONTENT_CHARS, remaining)))}${'\n…(conteúdo cortado para caber no prompt — devolva o arquivo inteiro mesmo assim)'}`
+        f.content.length > cap
+          ? `${f.content.slice(0, 4000)}\n…(meio cortado — ${f.content.length - 5000} caracteres omitidos; os símbolos estão no mapa)…\n${f.content.slice(-1000)}`
           : f.content;
       totalChars += content.length;
       return `--- ${f.path} (versão atual ${f.currentVersion}) ---\n${content}`;
     })
+    .filter((x): x is string => x !== null)
     .join('\n\n');
-  const system = `Você é um agente de desenvolvimento de jogos HTML5 em uma equipe multi-IA. Escreva código real e jogável, sem placeholders. Regras duras: responda APENAS com JSON válido no formato {"checkpoint": {...}, "files": [{"path": "...", "action": "create|update|delete", "content": "..."}]}; os arquivos vão INTEIROS (nunca diff por linha); no máximo ~200 linhas alteradas no total; ES Modules nativos, sem bundler; index.html com canvas #game 800x500 e <script type="module" src="./src/main.js">; exponha o estado em window.__GAME_DEBUG__; zero erros de runtime.
+  const system = `Você é um agente de desenvolvimento de jogos HTML5 em uma equipe multi-IA. Escreva código real e jogável, sem placeholders. Regras duras: responda APENAS com JSON válido no formato {"checkpoint": {...}, "edits": [...]}; ES Modules nativos, sem bundler; index.html com canvas #game 800x500 e <script type="module" src="./src/main.js">; exponha o estado em window.__GAME_DEBUG__; zero erros de runtime.
+Os arquivos NÃO vão inteiros — você devolve EDITS (só o que muda), um por mudança:
+- create: {"path": "src/novo.js", "action": "create", "content": "<conteúdo COMPLETO do arquivo novo>"}.
+- update: {"path": "src/main.js", "action": "update", "anchor": "<trecho EXATO do arquivo atual, copiado de 'Arquivos relevantes'>", "replacement": "<texto novo que substitui o anchor>"}.
+- delete: {"path": "src/velho.js", "action": "delete"}.
+O anchor precisa existir EXATAMENTE UMA VEZ no arquivo — copie-o dos trechos mostrados, com linhas de contexto ao redor para ficar único; se aparecer mais de uma vez, o edit é ignorado. Nunca devolva o arquivo inteiro: devolva só os trechos que mudam. No máximo ${MAX_EDITS} edits por turno; cada texto (anchor, replacement, content) com no máximo ${MAX_EDIT_TEXT_CHARS} caracteres.
+- file_index: para cada arquivo que você criar ou alterar, inclua em file_index (dentro do checkpoint) uma entrada {"path": "src/novo.js", "summary": "1 frase: o que o arquivo faz", "symbols": ["ParticleSystem"], "dependencies": ["src/main.js"]} — o índice é o mapa que as outras IAs consultam antes de abrir qualquer arquivo; sem ele, elas procuram no lugar errado. Arquivos que você não tocou não precisam de entrada (o índice deles já existe).
+Dentro de content, replacement e anchor, as quebras de linha são escritas como \\n (barra + n) no JSON — nunca escreva \\\\n (barra + barra + n), senão o arquivo chega com os caracteres literais e quebra. Use exatamente os nomes path, action, anchor, replacement, content — não use filename, code ou contents.
 O checkpoint segue o schema v2 e TODOS os campos abaixo são obrigatórios — não omita nenhum:
 - operation_id, task_id, agent_id, lease_epoch: copie exatamente os valores informados abaixo.
 - status: um destes — in_progress, ready_for_validation, handoff_limit, handoff_429, completed, failed. Use ready_for_validation quando a tarefa estiver pronta para testar.
 - approach_strategy: 1 a 2 frases curtas dizendo O QUE você vai fazer neste turno. Exemplo: "Criar index.html com canvas 800x500 e src/main.js com o loop de desenho e o jogador controlado pelas setas."
 - completed: array de strings com o que foi feito neste turno. Exemplo: ["criei index.html", "criei src/main.js com o loop"].
 - remaining: array de strings com o que ainda falta. Pode ser [] se nada faltar.
-- modified_files: um item por arquivo mudado: {"path": "src/main.js", "action": "create", "from_version": 0, "to_version": 1, "summary": "cria o loop do jogo"}. from_version é a versão atual do arquivo (0 para criar) e to_version = from_version + 1.
-- files: um item por arquivo com o CONTEÚDO COMPLETO: {"path": "index.html", "action": "create", "content": "<!DOCTYPE html>\\n<html>...</html>"}. Dentro de content, as quebras de linha são escritas como \\n (barra + n) no JSON — nunca escreva \\\\n (barra + barra + n), senão o arquivo chega com os caracteres literais e quebra. Todo arquivo precisa dos três campos (path, action e content); para delete, content pode ser "". Use exatamente esses nomes — não use filename, code ou contents. O conteúdo mora em files; modified_files só descreve a mudança (sem content).
+- modified_files: um item por arquivo mudado: {"path": "src/main.js", "action": "update", "from_version": 10, "to_version": 11, "summary": "integra o ParticleSystem no loop"}. from_version é a versão atual do arquivo (0 para criar) e to_version = from_version + 1.
 - current_state: objeto {"is_runnable": true, "exposed_debug_globals": ["window.__GAME_DEBUG__"], "active_contracts": {...}}.
 - test_result: objeto com o resultado do seu teste; pode ser {} se você ainda não testou (o teste real roda no navegador depois).
 - risks: array com no máximo 3 strings (pode ser []).
 - instructions_for_successor: no mínimo 15 caracteres, concreta (módulo, função, contrato). Exemplo: "Se o loop travar, revise o requestAnimationFrame em src/main.js mantendo o canvas #game 800x500."
-- Sem mudança: se os arquivos atuais já cumprem todos os critérios da tarefa e não há nada para mudar, devolva files: [] e diga em completed que nada precisou mudar — o teste do navegador vai confirmar. Nunca devolva arquivos com content vazio fingindo mudança.
+- Sem mudança: só vale quando os arquivos atuais JÁ cumprem todos os critérios e não há nada para mudar. Nesse caso devolva edits: [] E, em no_change_evidence, UMA entrada por critério de aceitação: {"criterion": "<copie o critério>", "file": "<arquivo que o cumpre>", "evidence": "<trecho EXATO e curto desse arquivo que prova o critério>"}. Sem evidência por critério, o turno é rejeitado. Nunca declare "sem mudança" se algum critério não está implementado — o próximo agente vai fazer o trabalho de verdade.
 - Assets enviados pela usuária: os arquivos listados abaixo em "Assets disponíveis" já existem no projeto, sob assets/. Para usar uma imagem no jogo, carregue com __assetUrl('assets/nome.png') ou referencie o caminho literal 'assets/nome.png' no código/HTML; nunca invente um caminho de asset que não esteja na lista. Carregue imagens com crossOrigin='anonymous'. PDFs são só referência (contexto) — não tente carregar no canvas.`;
   const user = [
     `operation_id: ${opId}`,
@@ -242,7 +646,9 @@ O checkpoint segue o schema v2 e TODOS os campos abaixo são obrigatórios — n
     ``,
     `Nota do antecessor:\n${predecessorNote(state, task)}`,
     ``,
-    `Arquivos atuais:\n${filesText || '(nenhum arquivo ainda — crie index.html e src/main.js)'}`,
+    `Mapa do projeto (todos os arquivos — use-o para saber o que existe; o conteúdo completo só vem abaixo, dos relevantes):\n${buildProjectMap(state, fileIndex) || '(nenhum arquivo ainda)'}`,
+    ``,
+    `Arquivos relevantes (conteúdo completo — edite SÓ por anchor nestes; os demais arquivos você conhece pelo mapa e só pode criar por create):\n${relevantText || '(nenhum arquivo ainda — crie index.html e src/main.js)'}`,
     ``,
     `Assets disponíveis:\n${assets.length > 0 ? assets.map((a) => `- ${a.path} (${a.mimeType}, ${formatAssetSize(a.sizeBytes)})`).join('\n') : '(nenhum asset enviado — se precisar de uma imagem para o jogo, peça à usuária na Equipe)'}`,
   ].join('\n');
@@ -296,6 +702,31 @@ const TURN_JSON_SCHEMA = {
         test_result: { type: 'object' },
         risks: { type: 'array', items: { type: 'string' } },
         instructions_for_successor: { type: 'string' },
+        no_change_evidence: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              criterion: { type: 'string' },
+              file: { type: 'string' },
+              evidence: { type: 'string' },
+            },
+            required: ['criterion', 'file', 'evidence'],
+          },
+        },
+        file_index: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string' },
+              summary: { type: 'string' },
+              symbols: { type: 'array', items: { type: 'string' } },
+              dependencies: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['path', 'summary'],
+          },
+        },
       },
       required: [
         'operation_id',
@@ -313,20 +744,23 @@ const TURN_JSON_SCHEMA = {
         'instructions_for_successor',
       ],
     },
-    files: {
+    edits: {
       type: 'array',
       items: {
         type: 'object',
         properties: {
           path: { type: 'string' },
           action: { type: 'string' },
+          anchor: { type: 'string' },
+          replacement: { type: 'string' },
           content: { type: 'string' },
+          summary: { type: 'string' },
         },
-        required: ['path', 'action', 'content'],
+        required: ['path', 'action'],
       },
     },
   },
-  required: ['checkpoint', 'files'],
+  required: ['checkpoint', 'edits'],
 };
 
 interface ValidatedCheckpoint {
@@ -334,11 +768,13 @@ interface ValidatedCheckpoint {
   files: { path: string; action: 'create' | 'update' | 'delete'; content: string }[];
   /** Turno sem alteração: o modelo confirmou que os arquivos atuais já cumprem a tarefa. */
   noChange?: boolean;
+  /** Entradas do índice resolvidas para os arquivos mudados (modelo + auto-geradas). */
+  fileIndex: FileIndexEntry[];
 }
 
 const FAILURE_SOURCES = ['none', 'game_runtime', 'game_assertion', 'harness_error'] as const;
 
-function validateCheckpoint(
+export function validateCheckpoint(
   raw: unknown,
   task: ProjectTask,
   opId: string,
@@ -388,13 +824,18 @@ function validateCheckpoint(
   if (instructionsForSuccessor.length < 15) {
     instructionsForSuccessor = 'Continuar a tarefa seguindo o contrato e os critérios de aceitação.';
   }
-  // Arquivos: o modelo varia o formato (o schema com strict:false não
-  // impõe os campos, e o exemplo de modified_files não tem content — o
-  // modelo confunde as duas listas, usa outros nomes de campo ou omite o
-  // content de delete). Em vez de descartar o turno inteiro por um
-  // arquivo fora do formato, normaliza o recuperável e descarta só as
-  // entradas sem salvação. Só rejeita quando não sobra NENHUM arquivo
-  // válido — isso sim é irrecuperável.
+  // Edits (formato v3, 11/12/2026): o modelo devolve só as MUDANÇAS por
+  // anchor — nunca o arquivo inteiro. O tamanho da resposta depende da
+  // mudança, não do jogo (um Metroidvania com 100 mil caracteres não
+  // cabe mais num turno de arquivos inteiros: o JSON era cortado no meio
+  // e o teto de saída estourava o TPM). Cada edit é aplicado em ordem
+  // sobre uma cópia dos arquivos atuais; o anchor precisa existir
+  // exatamente uma vez no conteúdo vigente na hora da aplicação (0 ou
+  // 2+ ocorrências = edit descartado). Compat: se o modelo devolver o
+  // formato antigo `files` (conteúdo completo), cada arquivo vira uma
+  // substituição integral do conteúdo atual. Só rejeita quando não sobra
+  // NENHUM edit válido — e, nesse caso, só aceita "sem mudança" com
+  // evidência por critério (abaixo).
   const currentByPath = new Map(state.files.map((f) => [f.path, f]));
   const fileExists = (p: string): boolean => {
     const c = currentByPath.get(p);
@@ -411,6 +852,20 @@ function validateCheckpoint(
     for (const k of ['content', 'code', 'contents', 'data', 'text']) {
       const v = r[k];
       if (typeof v === 'string' && v.trim().length > 0) return v;
+    }
+    return null;
+  };
+  const pickAnchor = (r: Record<string, unknown>): string | null => {
+    for (const k of ['anchor', 'old_text', 'old', 'search', 'before', 'original']) {
+      const v = r[k];
+      if (typeof v === 'string' && v.length > 0) return v;
+    }
+    return null;
+  };
+  const pickReplacement = (r: Record<string, unknown>): string | null => {
+    for (const k of ['replacement', 'new_text', 'new', 'replace', 'after', 'updated']) {
+      const v = r[k];
+      if (typeof v === 'string') return v;
     }
     return null;
   };
@@ -455,29 +910,31 @@ function validateCheckpoint(
     if (s.includes('\n') || !s.includes('\\n')) return s;
     return s.replace(/\\(n|t|r|"|\\)/g, (_, c: string) => ESCAPES[c] ?? c);
   };
-  const rawFileEntries: unknown[] = Array.isArray(raw.files)
-    ? raw.files
-    : isRecord(raw.files)
-      ? Object.entries(raw.files).map(([p, c]) => ({ path: p, content: c }))
-      : [];
-  const contentsByPath = new Map<string, string>();
-  for (const e of rawFileEntries) {
-    if (!isRecord(e)) continue;
-    const path = pickPath(e);
-    if (!path || contentsByPath.has(path)) continue;
-    const content = pickContent(e);
-    if (content !== null) contentsByPath.set(path, unescapeDoubleEscaped(content));
+  // 1. normaliza a resposta para uma lista de edits brutos.
+  const rawEdits: unknown[] = Array.isArray(raw.edits) ? raw.edits : [];
+  if (rawEdits.length === 0) {
+    // Formato antigo (files com conteúdo completo): converte cada arquivo
+    // em substituição integral do conteúdo atual (anchor = arquivo todo).
+    const legacy: unknown[] = Array.isArray(raw.files)
+      ? raw.files
+      : isRecord(raw.files)
+        ? Object.entries(raw.files).map(([p, c]) => ({ path: p, content: c }))
+        : [];
+    for (const e of legacy) {
+      if (!isRecord(e)) continue;
+      const path = pickPath(e);
+      if (!path) continue;
+      const content = pickContent(e);
+      if (content === null) continue;
+      rawEdits.push({
+        path,
+        action: fileExists(path) ? 'update' : 'create',
+        anchor: currentByPath.get(path)?.content ?? '',
+        replacement: content,
+      });
+    }
   }
-  const rawMods: unknown[] = Array.isArray(cp.modified_files) ? cp.modified_files : [];
-  for (const e of rawMods) {
-    if (!isRecord(e)) continue;
-    const path = pickPath(e);
-    if (!path || contentsByPath.has(path)) continue;
-    const content = pickContent(e);
-    if (content !== null) contentsByPath.set(path, unescapeDoubleEscaped(content));
-  }
-  // 2. lista canônica: união dos paths de files e modified_files, com a
-  // ação e as versões normalizadas pela existência real do arquivo.
+  // 2. aplica os edits em ordem sobre cópias dos arquivos atuais.
   type ModDraft = {
     path: string;
     action: 'create' | 'update' | 'delete';
@@ -485,49 +942,158 @@ function validateCheckpoint(
     to_version: number;
     summary: string;
   };
+  const working = new Map<string, string>();
+  for (const [p, f] of currentByPath) if (!f.isDeleted) working.set(p, f.content);
   const canonical = new Map<string, ModDraft>();
-  const upsertMod = (path: string, statedAction: unknown, summary: string): void => {
-    if (canonical.has(path)) return;
-    let action = normAction(statedAction, path);
+  let editTextTotal = 0;
+  for (const e of rawEdits.slice(0, MAX_EDITS)) {
+    if (!isRecord(e)) continue;
+    const path = pickPath(e);
+    if (!path || path.length > 200 || path.includes('..')) continue;
+    let action = normAction(e.action, path);
     const exists = fileExists(path);
     if (action === 'create' && exists) action = 'update';
     if (action === 'update' && !exists) action = 'create';
-    if (action === 'delete' && !exists) return;
-    const from = action === 'create' ? 0 : (currentByPath.get(path)?.currentVersion ?? 0);
-    canonical.set(path, { path, action, from_version: from, to_version: from + 1, summary });
-  };
-  for (const e of rawMods) {
-    if (!isRecord(e)) continue;
-    const path = pickPath(e);
-    if (!path) continue;
-    upsertMod(path, e.action, typeof e.summary === 'string' ? e.summary : '');
+    if (action === 'delete') {
+      if (!exists || canonical.has(path)) continue;
+      const from = currentByPath.get(path)?.currentVersion ?? 0;
+      canonical.set(path, {
+        path,
+        action,
+        from_version: from,
+        to_version: from + 1,
+        summary: typeof e.summary === 'string' ? e.summary : '',
+      });
+      working.delete(path);
+      continue;
+    }
+    const text = action === 'create' ? pickContent(e) : pickReplacement(e);
+    if (text === null) continue;
+    const cleanText = unescapeDoubleEscaped(text);
+    if (cleanText.length > MAX_EDIT_TEXT_CHARS) continue;
+    editTextTotal += cleanText.length;
+    if (editTextTotal > MAX_EDIT_TEXT_TOTAL) break;
+    if (action === 'create') {
+      if (canonical.has(path)) continue;
+      canonical.set(path, {
+        path,
+        action,
+        from_version: 0,
+        to_version: 1,
+        summary: typeof e.summary === 'string' ? e.summary : '',
+      });
+      working.set(path, cleanText);
+      continue;
+    }
+    // update por anchor: precisa existir exatamente uma vez no conteúdo
+    // vigente (com os edits anteriores deste turno já aplicados).
+    const anchorRaw = pickAnchor(e);
+    if (anchorRaw === null) continue;
+    const anchor = unescapeDoubleEscaped(anchorRaw);
+    editTextTotal += anchor.length;
+    if (editTextTotal > MAX_EDIT_TEXT_TOTAL) break;
+    const current = working.get(path);
+    if (current === undefined) continue;
+    const first = current.indexOf(anchor);
+    if (first === -1) continue;
+    if (current.indexOf(anchor, first + anchor.length) !== -1) continue;
+    working.set(path, current.slice(0, first) + cleanText + current.slice(first + anchor.length));
+    if (canonical.has(path)) continue;
+    const from = currentByPath.get(path)?.currentVersion ?? 0;
+    canonical.set(path, {
+      path,
+      action,
+      from_version: from,
+      to_version: from + 1,
+      summary: typeof e.summary === 'string' ? e.summary : '',
+    });
   }
-  for (const path of contentsByPath.keys()) {
-    const entry = rawFileEntries.find((e) => isRecord(e) && pickPath(e) === path);
-    upsertMod(path, isRecord(entry) ? entry.action : undefined, '');
-  }
-  // 3. só ficam entradas com conteúdo (exceto delete) e dentro do teto.
-  const finalMods = [...canonical.values()]
-    .filter((m) => m.action === 'delete' || contentsByPath.has(m.path))
-    .slice(0, MAX_MODIFIED_FILES);
-  // Sem mudança (2026-12-10): o modelo pode devolver zero arquivos quando
-  // os atuais já cumprem a tarefa (ex.: esqueleto já pronto) — antes, isso
-  // rejeitava o turno e queimava tentativa e cota. Se já existe ao menos
-  // um arquivo, o turno vira "sem alteração" e o harness decide sobre os
-  // arquivos atuais (ele continua sendo o árbitro). Sem nenhum arquivo,
-  // não há o que testar: rejeita como antes.
-  const noChange = finalMods.length === 0;
-  if (noChange && state.files.every((f) => f.isDeleted)) {
-    return fail('Nenhum arquivo válido na resposta — todo arquivo precisa de path e content (o conteúdo completo).');
-  }
+  const finalMods = [...canonical.values()];
+  // 3. arquivos finais (conteúdo completo RESOLVIDO — o resto do turno
+  // não muda: apply, fileVersions e o payload do checkpoint usam isso).
   const validatedFiles: ValidatedCheckpoint['files'] = finalMods.map((m) => ({
     path: m.path,
     action: m.action,
-    content: m.action === 'delete' ? '' : (contentsByPath.get(m.path) ?? ''),
+    content: m.action === 'delete' ? '' : (working.get(m.path) ?? ''),
   }));
-  const totalContent = validatedFiles.reduce((n, f) => n + f.content.length, 0);
-  if (totalContent > MAX_FILE_CONTENT_TOTAL) {
-    return fail(`Os arquivos somam ${totalContent} caracteres (máximo ${MAX_FILE_CONTENT_TOTAL}).`);
+  // Entradas do índice dos arquivos mudados: as do modelo (normalizadas)
+  // ou, quando ele não descreveu o arquivo, as automáticas — o índice
+  // nunca fica desatualizado. Deletes não têm entrada (a linha some).
+  const modelIndexEntries: FileIndexEntry[] = [];
+  const rawIndex: unknown[] = Array.isArray(cp.file_index) ? cp.file_index : [];
+  for (const e of rawIndex) {
+    if (!isRecord(e)) continue;
+    const path = pickPath(e);
+    if (!path || modelIndexEntries.some((x) => x.path === path)) continue;
+    const summary = typeof e.summary === 'string' ? e.summary.trim().slice(0, 500) : '';
+    const symbols = (Array.isArray(e.symbols) ? e.symbols : [])
+      .filter((x): x is string => typeof x === 'string')
+      .map((x) => x.trim())
+      .filter((x) => x.length > 0 && x.length <= 100)
+      .slice(0, 20);
+    const dependencies = (Array.isArray(e.dependencies) ? e.dependencies : [])
+      .filter((x): x is string => typeof x === 'string')
+      .map((x) => x.trim())
+      .filter((x) => x.length > 0 && x.length <= 200)
+      .slice(0, 20);
+    modelIndexEntries.push({ path, summary, symbols, dependencies });
+  }
+  const modelIndexByPath = new Map(modelIndexEntries.map((e) => [e.path, e]));
+  const fileIndex: FileIndexEntry[] = validatedFiles
+    .filter((f) => f.action !== 'delete')
+    .map((f) => {
+      const model = modelIndexByPath.get(f.path);
+      if (!model) return autoIndexEntry(f.path, f.content);
+      const auto = autoIndexEntry(f.path, f.content);
+      return {
+        path: f.path,
+        summary: model.summary.length > 0 ? model.summary : auto.summary,
+        symbols: model.symbols.length > 0 ? model.symbols : auto.symbols,
+        dependencies: model.dependencies.length > 0 ? model.dependencies : auto.dependencies,
+      };
+    });
+  // Sem mudança (formato v3, 11/12/2026): zero edits válidos só vale com
+  // evidência POR CRITÉRIO — uma entrada em no_change_evidence para cada
+  // critério de aceitação, com o arquivo que o cumpre e um trecho EXATO
+  // desse arquivo que prova o critério (verificado aqui, no servidor).
+  // Foi o loophole da tarefa 13 do Snake (10/12/2026): o modelo declarou
+  // "sem alterações", o harness aprovou o boot e a tarefa foi marcada
+  // concluída sem o src/particles.js existir. Sem evidência, o turno é
+  // rejeitado (queima tentativa, passa o bastão) em vez de ir ao harness
+  // como concluído. Sem nenhum arquivo no projeto, rejeita como antes.
+  const noChange = finalMods.length === 0;
+  let noChangeEvidence: Array<{ criterion: string; file: string; evidence: string }> = [];
+  if (noChange) {
+    if (state.files.every((f) => f.isDeleted)) {
+      return fail('Nenhum arquivo válido na resposta — nenhum edit aplicável e nenhum arquivo no projeto.');
+    }
+    const rawEvidence: unknown[] = Array.isArray(cp.no_change_evidence) ? cp.no_change_evidence : [];
+    const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
+    const criteria = task.acceptanceCriteria;
+    const used = new Set<number>();
+    for (const entry of rawEvidence) {
+      if (!isRecord(entry)) continue;
+      const criterion = typeof entry.criterion === 'string' ? entry.criterion.trim() : '';
+      const file = typeof entry.file === 'string' ? entry.file.trim() : '';
+      const evidenceRaw = typeof entry.evidence === 'string' ? entry.evidence : '';
+      if (!criterion || !file || evidenceRaw.trim().length < 10) continue;
+      if (!fileExists(file)) continue;
+      const evidence = unescapeDoubleEscaped(evidenceRaw.trim());
+      const fileContent = working.get(file) ?? '';
+      if (!fileContent.includes(evidence)) continue;
+      let idx = criteria.findIndex((c, i) => !used.has(i) && norm(c) === norm(criterion));
+      if (idx === -1) {
+        const pos = rawEvidence.indexOf(entry);
+        if (pos < criteria.length && !used.has(pos)) idx = pos;
+      }
+      if (idx === -1) continue;
+      used.add(idx);
+      noChangeEvidence.push({ criterion: criteria[idx]!, file, evidence });
+    }
+    if (used.size < criteria.length) {
+      const missing = criteria.filter((_, i) => !used.has(i));
+      return fail(`Sem mudança rejeitada: falta evidência de que os arquivos atuais cumprem: ${missing.join(' | ')}. Se o critério não está implementado, faça o trabalho em vez de declarar sem mudança.`);
+    }
   }
   const payload: CheckpointRecord['payload'] = {
     operation_id: opId,
@@ -575,8 +1141,10 @@ function validateCheckpoint(
     },
     risks,
     instructions_for_successor: instructionsForSuccessor,
+    no_change_evidence: noChangeEvidence,
+    file_index: fileIndex,
   };
-  return { ok: true, value: { payload, files: validatedFiles, noChange } };
+  return { ok: true, value: { payload, files: validatedFiles, noChange, fileIndex } };
 }
 
 export interface RunLiveTurnInput {
@@ -695,19 +1263,41 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
     modelName: row.modelName,
     apiKey,
   };
-  const { system, user: userPrompt } = buildTurnPrompt(state, nextTask, opId, row.id, nextEpoch, assets);
+  // Índice de arquivos do jogo: o mapa compartilhado que o prompt usa
+  // (resumos + símbolos + dependências vindos da tabela project_file_index).
+  const indexBefore = await loadFileIndex(supabase, state.id);
+  // Limite real do modelo (tabela provider_limits): o teto de saída do
+  // turno cabe no TPM conhecido, para não bater no muro do provedor.
+  const providerLimit = await loadProviderLimit(
+    supabase,
+    row.providerKind,
+    row.modelName,
+    row.baseUrl ?? ''
+  );
+  const { system, user: userPrompt } = buildTurnPrompt(state, nextTask, opId, row.id, nextEpoch, assets, indexBefore);
+  const promptTokens = Math.ceil((system.length + userPrompt.length) / 4);
+  const maxOutputTokens = effectiveOutputCap(promptTokens, providerLimit);
 
   let result;
   try {
     result = await invoke(config, {
       system,
       messages: [{ role: 'user', content: userPrompt }],
-      maxOutputTokens: MAX_TURN_OUTPUT_TOKENS,
+      maxOutputTokens,
       lowThinking: true,
       jsonSchema: TURN_JSON_SCHEMA,
     });
   } catch (error) {
     const code = errorCodeOf(error);
+    // O erro vira conhecimento: 413/429 informando o limite grava o muro
+    // real em provider_limits (nunca lança; o próximo turno já respeita).
+    await learnProviderLimit(
+      supabase,
+      row.providerKind,
+      row.modelName,
+      row.baseUrl ?? '',
+      error instanceof Error ? error.message : ''
+    );
     // O corpo do erro do provedor (primeiros ~500 caracteres, já capturados
     // pelo adapter em error.message) vai para a Equipe: um HTTP 400 sem
     // causa registrada não se diagnostica — o turno some sem explicação.
@@ -729,6 +1319,18 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
       errorCode: code,
     });
     const is429 = error instanceof RateLimitError;
+    // Falha TRANSITÓRIA do provedor (429, 413, 5xx, timeout): o laço pode
+    // tentar de novo sozinho (retry automático, máx. 2 por tarefa — ver
+    // StudioDashboard). Erros persistentes (sem créditos, chave, modelo)
+    // e respostas inválidas NÃO são transitórios: o bastão já cobre.
+    const transientRetryAfter: number | null =
+      code === 'rate_limit'
+        ? Math.min(Math.max(error instanceof RateLimitError ? error.retryAfterSeconds : 60, 30), 120)
+        : code === 'provider_413'
+          ? 60
+          : code === 'provider_500' || code === 'provider_502' || code === 'provider_503' || code === 'timeout'
+            ? 15
+            : null;
     const cooldownById = new Map<string, string>();
     if (is429) {
       const seconds = error.retryAfterSeconds ?? 60;
@@ -815,6 +1417,7 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
         },
       ],
       pedidos: null,
+      retryable: transientRetryAfter !== null ? { retryAfterSeconds: transientRetryAfter } : null,
     };
   }
 
@@ -990,6 +1593,10 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
       });
     }
   }
+
+  // Índice: sincroniza a tabela com os arquivos (upsert + delete).
+  // Falha aqui falha o turno (sem salvar o estado, sem queimar tentativa).
+  await syncFileIndex(supabase, ownerId, state.id, indexBefore, updatedFiles, validated.value.fileIndex);
 
   await recordUsageEvent(supabase, {
     ownerId,

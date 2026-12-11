@@ -100,6 +100,7 @@ async function handleTurn(
         message: result.message,
         equipe: result.equipe,
         pedidos: result.pedidos,
+        retryable: result.retryable ?? null,
       });
     }
 

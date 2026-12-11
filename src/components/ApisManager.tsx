@@ -20,6 +20,7 @@ import {
 import { API_PRESETS, providerLabel } from '@/lib/agents/presets';
 import { agentColor, agentInitial } from '@/lib/agents/colors';
 import type { AgentWithUsage } from '@/lib/agents/store';
+import type { ProviderLimit } from '@/lib/types';
 import type { ProviderKind } from '@/lib/providers/adapters';
 import { postAi } from '@/lib/ai-backend';
 
@@ -109,16 +110,18 @@ const inputCls =
   'w-full rounded-xl border border-line bg-base px-3 py-2.5 text-sm text-ink placeholder:text-muted/60 focus:border-neon-cyan focus:outline-none';
 const labelCls = 'mb-1 block text-xs font-semibold uppercase tracking-wide text-muted';
 
+type AgentWithLimit = AgentWithUsage & { limit?: ProviderLimit | null };
+
 export function ApisManager({
   initialAgents,
   loadError,
   secretConfigured,
 }: {
-  initialAgents: AgentWithUsage[];
+  initialAgents: AgentWithLimit[];
   loadError: string | null;
   secretConfigured: boolean;
 }) {
-  const [agents, setAgents] = useState<AgentWithUsage[]>(initialAgents);
+  const [agents, setAgents] = useState<AgentWithLimit[]>(initialAgents);
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
@@ -514,7 +517,7 @@ export function ApisManager({
           <div className="mb-3 grid grid-cols-2 gap-3">
             <div>
               <label className={labelCls} htmlFor="dailyTokenLimit">
-                Limite diário (tokens)
+                Orçamento diário (tokens)
               </label>
               <input
                 id="dailyTokenLimit"
@@ -526,6 +529,10 @@ export function ApisManager({
                 onChange={(e) => setForm((f) => ({ ...f, dailyTokenLimit: e.target.value }))}
                 className={inputCls}
               />
+              <p className="mt-1 text-xs text-muted">
+                Seu controle de gasto — não é o limite do provedor. O limite
+                real do modelo aparece no cartão do agente.
+              </p>
             </div>
             <div>
               <label className={labelCls} htmlFor="priority">
@@ -674,7 +681,7 @@ export function ApisManager({
               <div className="mt-3">
                 <div className="flex items-center justify-between text-xs text-muted">
                   <span>
-                    Hoje: {formatTokens(agent.usedTodayTokens)} /{' '}
+                    Hoje (orçamento): {formatTokens(agent.usedTodayTokens)} /{' '}
                     {formatTokens(agent.dailyTokenLimit)} tokens
                   </span>
                   <span className="font-mono">{agent.usedTodayPct}%</span>
@@ -690,6 +697,50 @@ export function ApisManager({
                     Em cooldown até {formatTime(agent.cooldownUntil)}.
                   </p>
                 )}
+              </div>
+
+              <div className="mt-3 rounded-xl border border-line bg-base/60 p-3 text-xs">
+                <p className="font-semibold text-ink">
+                  Limites do provedor{' '}
+                  {agent.limit ? (
+                    <span className="ml-1 rounded-full border border-line px-2 py-0.5 text-[10px] font-semibold text-muted">
+                      {agent.limit.source === 'learned' ? 'aprendido de erro' : 'documentado'}
+                    </span>
+                  ) : (
+                    <span className="font-normal text-muted">
+                      (desconhecido — o site aprende no primeiro erro do provedor)
+                    </span>
+                  )}
+                </p>
+                {agent.limit && (
+                  <p className="mt-1 leading-relaxed text-muted">
+                    Contexto:{' '}
+                    {agent.limit.contextWindowTokens === null
+                      ? 'desconhecido'
+                      : `${formatTokens(agent.limit.contextWindowTokens)} tokens`}{' '}
+                    · Saída máx.:{' '}
+                    {agent.limit.maxOutputTokens === null
+                      ? 'desconhecido'
+                      : `${formatTokens(agent.limit.maxOutputTokens)} tokens`}{' '}
+                    · TPM:{' '}
+                    {agent.limit.tpmLimit === null ? 'desconhecido' : formatTokens(agent.limit.tpmLimit)}{' '}
+                    · RPM:{' '}
+                    {agent.limit.rpmLimit === null ? 'desconhecido' : formatTokens(agent.limit.rpmLimit)}
+                    {agent.limit.tpdLimit !== null && (
+                      <> · Dia: {formatTokens(agent.limit.tpdLimit)} tokens</>
+                    )}
+                  </p>
+                )}
+                {agent.limit?.sourceDetail && (
+                  <p className="mt-1 text-[11px] leading-relaxed text-muted">
+                    {agent.limit.sourceDetail}
+                  </p>
+                )}
+                <p className="mt-1 text-[11px] text-muted">
+                  O &quot;Hoje&quot; acima é o seu orçamento diário — controle
+                  de gasto, não o limite do provedor. O turno já respeita o
+                  TPM conhecido: pedido + teto de saída cabem no limite.
+                </p>
               </div>
 
               {result && (

@@ -68,12 +68,20 @@ Cada projeto é UMA linha em `studio_projects` com o estado completo (`StudioPro
 ## Fluxo de um turno (live, Fase 4)
 1. Cliente chama `POST /api/turn` com `{ projectId, action: 'run_next_turn' }`.
 2. A rota carrega os agentes de `ai_agents` com o uso de hoje (`attachTodayUsage`) e chama `runLiveTurn`.
-3. O turno escolhe a próxima tarefa elegível e o agente com menor % do orçamento do dia (desempate: quem trabalhou há mais tempo), descriptografa só a chave dele e chama o provedor exigindo checkpoint v2 em JSON (máx. 16384 tokens de saída, `lowThinking`).
+3. O turno escolhe a próxima tarefa elegível e o agente com menor % do orçamento do dia (desempate: quem trabalhou há mais tempo), descriptografa só a chave dele e chama o provedor exigindo checkpoint v2 + EDITS por anchor em JSON (formato v3, 11/12/2026 — nunca arquivos inteiros; teto de saída 8192, ou o teto efetivo que cabe no TPM conhecido do modelo, `lowThinking`). O prompt inclui só os arquivos relevantes da tarefa + o mapa do projeto (do índice de arquivos).
 4. Resposta válida → arquivos aplicados (versões +1), checkpoint `ready_for_validation`, tarefa em `validating`, `usage_events` com `kind = 'turno'` e tokens reais, mensagem na Equipe (“assumiu”). Resposta inválida ou erro do provedor → `attempt_count` +1 e outro agente assume com a nota do antecessor; 429 grava `cooldown_until`.
 5. O dashboard muda para Preview; o harness testa o jogo no iframe e envia o relatório para `POST /api/harness`. O servidor aprova (tarefa `completed`, capa em `cover_data_url`) ou reprova (novo turno, outra estratégia ou pausa com chamado à usuária). As mensagens da Equipe/Pedidos só são gravadas depois do estado salvo, para um 409 não deixar mensagens órfãs.
 
 ## Modo live (Fase 4)
 Com `STUDIO_RUNTIME_MODE=live`, `/api/turn` usa os agentes de `ai_agents` (chaves descriptografadas só no servidor) e o fluxo acima. O planejador (`POST /api/pedidos` ou `/api/plan`) cria as tarefas; qualquer agente pode planejar ou executar. **Nenhuma migração nova foi necessária**: `chat_messages` já aceitava os canais `pedidos`/`equipe` e `usage_events` já aceitava os kinds `planejador`/`turno` (migração 002). Para ligar: trocar `STUDIO_RUNTIME_MODE` para `live` no projeto `game-studio-zuub` na Vercel e republicar (passo da usuária; o código só lê a variável).
+
+## Índice de arquivos do jogo (11/12/2026)
+
+Tabela `project_file_index` (migração 005): uma linha por arquivo do jogo — path, resumo (1 frase), símbolos (exports/funções) e dependências. É o mapa COMPARTILHADO: as IAs consultam o índice primeiro e só abrem os arquivos que precisam; a ZySide vê o mesmo mapa no gerenciador de arquivos da aba Arquivos (só visualização). O turno atualiza o índice dos arquivos que ele altera — as entradas vêm no checkpoint (`file_index`) e o servidor gera as que faltarem (resumo automático, marcado como tal) — o índice nunca fica desatualizado; apagar um arquivo apaga a linha. `GET /api/projects/[id]` devolve o índice junto do estado.
+
+## Limites reais por modelo (11/12/2026)
+
+Tabela `provider_limits` (migração 006): janela de contexto, saída máxima, TPM/RPM/RPD/TPD por (provedor, modelo, baseUrl). Só entra o que foi VERIFICADO (doc oficial ou erro real do provedor); NULL é "desconhecido", nunca inventado. O "limite diário" do /apis foi renomeado para **orçamento diário**: é o controle de gasto dela, não o limite do provedor. O /apis mostra, por agente, os limites conhecidos com a origem (documentado vs. aprendido de erro) e o uso real do dia ao lado. O turno usa o TPM conhecido: teto de saída efetivo = min(8192, saída máx. do modelo, TPM − prompt − 500) com piso de 2048. Quando o provedor devolve 413/429 informando o limite, o turno grava/atualiza `provider_limits` (o muro real é o MENOR valor: um teto de conta menor que o da doc rebaixa o efetivo) — o erro vira conhecimento, não só uma falha.
 
 ## Segurança
 - Site privado por login; APIs exigem usuário permitido; chaves de provedores só em variáveis de ambiente do servidor; nunca no navegador.

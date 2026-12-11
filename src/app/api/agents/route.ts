@@ -7,18 +7,24 @@ import {
   listAgents,
   todayUsageByAgent,
 } from '@/lib/agents/store';
+import { findProviderLimit, listProviderLimits } from '@/lib/limits/store';
 import { parseAgentForm } from '@/lib/agents/validate';
 
 export async function GET() {
   const ctx = await getUserClient();
   if (!ctx) return NextResponse.json({ error: 'Faça login para continuar.' }, { status: 401 });
   try {
-    const [agents, usage] = await Promise.all([
+    const [agents, usage, limits] = await Promise.all([
       listAgents(ctx.supabase),
       todayUsageByAgent(ctx.supabase, ctx.user.id),
+      listProviderLimits(ctx.supabase),
     ]);
+    const withUsage = attachTodayUsage(agents, usage);
     return NextResponse.json({
-      agents: attachTodayUsage(agents, usage),
+      agents: withUsage.map((a) => ({
+        ...a,
+        limit: findProviderLimit(limits, a.providerKind, a.modelName, a.baseUrl),
+      })),
       secretConfigured: isKeysSecretConfigured(),
     });
   } catch (error) {

@@ -55,6 +55,37 @@ export interface AgentInfo {
   lastDispatchedAt: string | null;
 }
 
+/** Limite conhecido de um provedor/modelo (tabela provider_limits): a verdade
+ * sobre o muro, não um número digitado. NULL = desconhecido (nunca inventado).
+ * source 'documented' = verificado em doc oficial; 'learned' = aprendido de
+ * um erro 413/429 real do provedor. */
+export interface ProviderLimit {
+  providerKind: string;
+  modelName: string;
+  baseUrl: string;
+  contextWindowTokens: number | null;
+  maxOutputTokens: number | null;
+  tpmLimit: number | null;
+  rpmLimit: number | null;
+  rpdLimit: number | null;
+  tpdLimit: number | null;
+  source: 'documented' | 'learned';
+  sourceDetail: string | null;
+  learnedAt: string | null;
+}
+
+/** Entrada do índice de arquivos do jogo (tabela project_file_index): o mapa compartilhado entre as IAs, a ZySide e o Aiden. */
+export interface FileIndexEntry {
+  /** Caminho no projeto, ex.: src/main.js. */
+  path: string;
+  /** 1 frase: o que o arquivo faz. */
+  summary: string;
+  /** Exports/funções principais. */
+  symbols: string[];
+  /** Arquivos que ele importa/usa (caminhos relativos ao projeto). */
+  dependencies: string[];
+}
+
 export interface CheckpointRecord {
   id: string;
   operationId: string;
@@ -97,6 +128,10 @@ export interface CheckpointRecord {
     };
     risks: string[];
     instructions_for_successor: string;
+    /** Evidência por critério (só em turnos "sem mudança" — formato v3, 11/12/2026). */
+    no_change_evidence?: Array<{ criterion: string; file: string; evidence: string }>;
+    /** Entradas do índice de arquivos dos arquivos mudados neste turno (formato v3, 11/12/2026). */
+    file_index?: FileIndexEntry[];
   };
   tokensSpent: number;
   costUsd: number;

@@ -169,3 +169,7 @@ supabase functions list
   devolve ações concretas (`add`/`remove`/`merge`) e aplica direto nas
   tarefas. `turno` não mudou (não importa `planner.ts`) e segue em v10.
   Detalhes em `docs/05-roadmap-e-pendencias.md`.
+
+## Atualização — turno formato v3 (11/12/2026)
+
+- `turno` redeployada (v12): `_shared/turn.ts` agora trabalha com EDITS por anchor (nunca arquivos inteiros), prompt enxuto (só arquivos relevantes + mapa do índice), evidência por critério no "sem mudança", índice de arquivos (`project_file_index`, lido e sincronizado a cada turno), limites reais (`provider_limits`: teto de saída efetivo cabe no TPM conhecido; 413/429 aprendem o limite) e `retryable` na resposta para o retry automático do cliente. `_shared/adapters.ts` preserva o corpo do 429 na mensagem (aprendizado de limites) — por isso `papo` (v4), `revisar` (v8) e `testar-chave` (v4) também foram redeployadas. `GET /api/projects/[id]` devolve o índice junto do estado. Detalhes em `docs/05-roadmap-e-pendencias.md`.
