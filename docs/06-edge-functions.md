@@ -158,3 +158,14 @@ supabase functions list
   leitura de `src/lib/assets/`) e inclui a seção “Assets disponíveis” +
   a regra de uso no prompt. A rota Vercel (`POST /api/turn`) faz o mesmo
   via `src/lib/assets/store.ts` (o `LiveContext` ganhou `projectId`).
+
+## Atualização — fluxo de Pedidos sem confirmação (10/12/2026)
+
+- `planejar` e `revisar` redeployadas (v7). O planejador agora checa
+  aprovação antes de planejar (`action: 'start_turn'`/`'no_tasks'`),
+  planeja em paralelo nos 2 melhores agentes e funde os planos com
+  dedupe por semelhança de título (`_shared/title-keys.ts`,
+  `_shared/approval.ts` — espelhos de `src/lib/live/`). A revisão agora
+  devolve ações concretas (`add`/`remove`/`merge`) e aplica direto nas
+  tarefas. `turno` não mudou (não importa `planner.ts`) e segue em v10.
+  Detalhes em `docs/05-roadmap-e-pendencias.md`.

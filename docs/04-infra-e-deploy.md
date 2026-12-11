@@ -1,10 +1,10 @@
 # Infraestrutura (sem segredos)
 
-Atualizado em 10/12/2026 (Fases 1, 2, 3 e 4 do briefing v2 concluídas).
+Atualizado em 10/12/2026 (Fases 1, 2, 3 e 4 do briefing v2 concluídas; + fluxo de Pedidos sem confirmação).
 
 ## GitHub
 - Repositório: `ZySides2/game-studio`, branch `main`.
-- O usuário **não** envia mais código pelo celular: o Aiden tem um token (fine-grained, só o repositório `game-studio`, Contents ler/escrever) e envia os commits pela API do GitHub. O push pelo git CLI não funciona com esse token; o envio usa o helper `push_via_api.py` (ver `custom-connectors/custom.github/CONNECTOR.md` na máquina do Aiden). A Vercel publica sozinha a cada push na `main`.
+- O usuário **não** envia mais código pelo celular: o Aiden tem um token (fine-grained, só o repositório `game-studio`, Contents ler/escrever) e envia os commits pela API do GitHub. O push pelo git CLI não funciona com esse token; o envio usa o helper `push_via_api.py` (ver `custom-connectors/custom.github/CONNECTOR.md` na máquina do Aiden). **Atenção: o script só envia os arquivos do commit HEAD** — com vários commits locais sem push, só o último vai (e o reset apaga os demais do clone local; os objetos ficam no reflog). Regra: **um push por commit, ou squash de tudo num único commit antes de rodar o script**. A Vercel publica sozinha a cada push na `main`.
 
 ## Vercel
 - Time/slug: `zy-sides2`.
@@ -29,8 +29,9 @@ Atualizado em 10/12/2026 (Fases 1, 2, 3 e 4 do briefing v2 concluídas).
 
 ## Continuação automática (10/12/2026)
 - O laço turno → harness → próximo turno é **client-side** (`StudioDashboard.tsx`): não há infra nova, cron, fila ou webhook. A página precisa ficar aberta — o teste do jogo roda no navegador dela.
+- O laço começa por (1) início automático após um plano/aprovação no Pedidos (`handleStartBuild`), (2) botão “Começar a construir” na aba Pedidos, ou (3) turno manual + aprovação do harness — nunca ao só abrir a página.
 - Única superfície nova: `POST /api/equipe` (mensagem de sistema na Equipe, só para a pausa dos 8 turnos) + o flag `auto: true` no corpo do turno (edge e Vercel) até `runLiveTurn`.
-- O deploy segue o push normal na Vercel + redeploy da função `turno` quando algo em `supabase/functions/_shared/` muda (a função importa `_shared/turn.ts` e `_shared/chat-project.ts`).
+- O deploy segue o push normal na Vercel + redeploy da função `turno` quando algo em `supabase/functions/_shared/` muda (a função importa `_shared/turn.ts` e `_shared/chat-project.ts`). As funções `planejar` e `revisar` foram redeployadas (v7) no fluxo de Pedidos sem confirmação — `turno` não precisou (não importa `planner.ts`).
 
 ## Assets e download do jogo (10/12/2026)
 - Bucket `game-assets` (privado) + tabela `project_assets`. Upload direto do navegador para o Storage (não passa pela Vercel); o Preview resolve `assets/...` para URLs assinadas de 1 h; o turno recebe a lista de assets no prompt; o zip do jogo é gerado no navegador com JSZip (dependência nova, ~14 KB gz).
