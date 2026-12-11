@@ -102,6 +102,7 @@ async function handleTurn(
         pedidos: result.pedidos,
         retryable: result.retryable ?? null,
         continueWithSuccessor: result.continueWithSuccessor ?? false,
+        qualityRetry: result.qualityRetry ?? false,
       });
     }
 

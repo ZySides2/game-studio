@@ -44,6 +44,10 @@ import type {
 import type { EquipeTag } from '@/lib/chat/project';
 import { extractJson } from '@/lib/live/planner';
 import { formatAssetSize, type AssetSummary } from '@/lib/assets/types';
+import {
+  classifyProviderErrorCode,
+  designateQualityNext,
+} from '@/lib/live/failure-class';
 
 export interface EquipeOut {
   agentId: string | null;
@@ -61,6 +65,8 @@ export interface LiveTurnResult {
   retryable?: { retryAfterSeconds: number } | null;
   /** Resposta inválida com sucessor designado: o laço pode continuar sozinho (F7) — o próximo agente assume sem toque manual. */
   continueWithSuccessor?: boolean;
+  /** Retry de qualidade (Fase 1, item 1): o MESMO agente tenta de novo com o erro exato — o cliente mostra isso no banner em vez de "o próximo agente assume". */
+  qualityRetry?: boolean;
 }
 
 /**
@@ -656,6 +662,17 @@ export function buildTurnPrompt(
   const noChangeBlock = hasKnownFailure
     ? `- FALHA CONHECIDA — VOCÊ TEM QUE CONSERTAR: o último teste do jogo reprovou (${task.lastFailureSource}, tentativa ${task.attemptCount}/${task.maxAttempts})${failureDetail ? ` — erro exato: ${failureDetail}` : ''}. O jogo está QUEBRADO neste momento: "sem mudança" NÃO é aceito enquanto houver falha registrada — o validador rejeita. Devolva EDITS que corrijam o erro acima (o próximo teste no navegador vai confirmar o conserto). Se o erro for em outro arquivo, corrija lá — o mapa do projeto diz onde fica cada coisa.`
     : `- Sem mudança: só vale quando os arquivos atuais JÁ cumprem todos os critérios e não há nada para mudar. Nesse caso devolva edits: [] E, em no_change_evidence, UMA entrada por critério de aceitação: {"criterion": "<copie o critério>", "file": "<arquivo que o cumpre>", "evidence": "<trecho EXATO e curto desse arquivo que prova o critério>"}. Sem evidência por critério, o turno é rejeitado. Nunca declare "sem mudança" se algum critério não está implementado — o próximo agente vai fazer o trabalho de verdade.`;
+  // Retry de qualidade (Fase 1, item 1): esta tentativa É o retry — o
+  // mesmo agente já falhou aqui e volta com o erro exato e o resumo do
+  // que ele mesmo tentou. Só vale para o próprio agente (agentId é o
+  // designado da tarefa): um sucessor não é "você mesmo". Sem o bloco,
+  // o modelo repetia a mesma resposta e falhava igual.
+  const qualityRetryBlock =
+    task.qualityRetryUsed === true &&
+    task.lastQualityError &&
+    agentId === task.assignedAgentId
+      ? `- RETRY DE QUALIDADE — VOCÊ MESMO: na tentativa anterior, você devolveu o código e ele foi rejeitado com o erro exato: ${task.lastQualityError}. Corrija exatamente isso agora — não repita a mesma resposta e não declare "sem mudança".`
+      : '';
   const system = `Você é um agente de desenvolvimento de jogos HTML5 em uma equipe multi-IA. Escreva código real e jogável, sem placeholders. Regras duras: responda APENAS com JSON válido no formato {"checkpoint": {...}, "edits": [...]}; ES Modules nativos, sem bundler; index.html com canvas #game 800x500 e <script type="module" src="./src/main.js">; exponha o estado em window.__GAME_DEBUG__; zero erros de runtime.
 Os arquivos NÃO vão inteiros — você devolve EDITS (só o que muda), um por mudança:
 - create: {"path": "src/novo.js", "action": "create", "content": "<conteúdo COMPLETO do arquivo novo>"}.
@@ -675,7 +692,7 @@ O checkpoint segue o schema v2 e TODOS os campos abaixo são obrigatórios — n
 - test_result: objeto com o resultado do seu teste; pode ser {} se você ainda não testou (o teste real roda no navegador depois).
 - risks: array com no máximo 3 strings (pode ser []).
 - instructions_for_successor: no mínimo 15 caracteres, concreta (módulo, função, contrato). Exemplo: "Se o loop travar, revise o requestAnimationFrame em src/main.js mantendo o canvas #game 800x500."
-${noChangeBlock}
+${noChangeBlock}${qualityRetryBlock ? `\n${qualityRetryBlock}` : ''}
 - Assets enviados pela usuária: os arquivos listados abaixo em "Assets disponíveis" já existem no projeto, sob assets/. Para usar uma imagem no jogo, carregue com __assetUrl('assets/nome.png') ou referencie o caminho literal 'assets/nome.png' no código/HTML; nunca invente um caminho de asset que não esteja na lista. Carregue imagens com crossOrigin='anonymous'. PDFs são só referência (contexto) — não tente carregar no canvas.`;
   const user = [
     `operation_id: ${opId}`,
@@ -1430,6 +1447,32 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
       now
     );
     const successor = successorCtx ? agents.find((a) => a.id === successorCtx.id) : null;
+    // Fase 1, item 1: falha de QUALIDADE (ex.: provider_400 =
+    // json_validate_failed do Groq) não passa o bastão de primeira — o
+    // MESMO agente tenta de novo uma vez com o erro exato. Só na segunda
+    // falha seguida sobe para o próximo. Indisponibilidade passa o bastão
+    // como sempre e fecha o episódio de qualidade (flag desliga).
+    const failureKind = classifyProviderErrorCode(code);
+    const qualityDesignation =
+      failureKind === 'quality'
+        ? designateQualityNext(
+            contexts,
+            nextTask.requiredCapabilities,
+            nextTask,
+            row.id,
+            providerDetail || translateErrorCode(code),
+            successor?.id ?? null,
+            now
+          )
+        : null;
+    const designatedAgentId =
+      qualityDesignation !== null
+        ? qualityDesignation.designatedAgentId
+        : successor?.id ?? null;
+    const designatedAgent = designatedAgentId
+      ? agents.find((a) => a.id === designatedAgentId) ?? null
+      : null;
+    const retrySameAgent = qualityDesignation?.retrySameAgent === true;
     const synced = syncStateAgents(state, agents, new Map(), new Map(), cooldownById, now);
     const nextState: StudioProjectState = {
       ...state,
@@ -1439,8 +1482,16 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
         t.id === nextTask.id
           ? {
               ...t,
-              status: successor ? ('assigned' as const) : ('pending' as const),
-              assignedAgentId: successor?.id ?? null,
+              status: designatedAgent ? ('assigned' as const) : ('pending' as const),
+              assignedAgentId: designatedAgent?.id ?? null,
+              qualityRetryUsed:
+                failureKind === 'quality'
+                  ? (qualityDesignation?.qualityRetryUsed ?? false)
+                  : false,
+              lastQualityError:
+                failureKind === 'quality'
+                  ? (qualityDesignation?.lastQualityError ?? null)
+                  : null,
             }
           : t
       ),
@@ -1451,10 +1502,16 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
           agentId: row.id,
           actorType: 'system' as const,
           layer: 'raw' as const,
-          eventType: is429 ? 'agent_429_handoff' : 'agent_failed_handoff',
+          eventType: is429
+            ? 'agent_429_handoff'
+            : retrySameAgent
+              ? 'agent_quality_retry'
+              : 'agent_failed_handoff',
           summary: is429
-            ? `${row.displayName} caiu por limite (429). Bastão transferido para ${successor?.displayName ?? 'fila de espera'} (epoch ${nextEpoch}).`
-            : `${row.displayName} falhou (${translateErrorCode(code)}). Bastão transferido para ${successor?.displayName ?? 'fila de espera'}.${persistent ? ` ${row.displayName} foi pausado automaticamente.` : ''}`,
+            ? `${row.displayName} caiu por limite (429). Bastão transferido para ${designatedAgent?.displayName ?? 'fila de espera'} (epoch ${nextEpoch}).`
+            : retrySameAgent
+              ? `${row.displayName} falhou com erro de qualidade (${translateErrorCode(code)}). Ele tenta de novo com o erro exato (epoch ${nextEpoch}).`
+              : `${row.displayName} falhou (${translateErrorCode(code)}). Bastão transferido para ${designatedAgent?.displayName ?? 'fila de espera'}.${persistent ? ` ${row.displayName} foi pausado automaticamente.` : ''}`,
           createdAt: nowIso,
         },
         ...state.events,
@@ -1463,20 +1520,31 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
     return {
       state: nextState,
       message: is429
-        ? `${row.displayName} bateu no limite (429) e passou o bastão para ${successor?.displayName ?? 'a fila'}. Toque em Executar para continuar.`
-        : `${row.displayName} falhou: ${translateErrorCode(code)}${detailSuffix}${persistent ? ' Ele foi pausado automaticamente — reative na aba APIs depois de resolver.' : ''} ${successor ? `${successor.displayName} assumiu — toque em Executar para continuar.` : 'Nenhum outro agente disponível.'}`,
+        ? `${row.displayName} bateu no limite (429) e passou o bastão para ${designatedAgent?.displayName ?? 'a fila'}. Toque em Executar para continuar.`
+        : retrySameAgent
+          ? `${row.displayName} falhou com erro de qualidade: ${translateErrorCode(code)}${detailSuffix} Ele tenta de novo com o erro exato.`
+          : `${row.displayName} falhou: ${translateErrorCode(code)}${detailSuffix}${persistent ? ' Ele foi pausado automaticamente — reative na aba APIs depois de resolver.' : ''} ${designatedAgent ? `${designatedAgent.displayName} assumiu — toque em Executar para continuar.` : 'Nenhum outro agente disponível.'}`,
       equipe: [
         {
           agentId: row.id,
           authorName: row.displayName,
           content: is429
-            ? `${row.displayName} caiu por limite (429) na tarefa “${nextTask.title}” e passou o bastão para ${successor?.displayName ?? 'a fila de espera'}. Nada foi perdido.`
-            : `${row.displayName} falhou na tarefa “${nextTask.title}”: ${translateErrorCode(code)}${detailSuffix}${persistent ? ' Ele foi pausado automaticamente.' : ''} ${successor ? `${successor.displayName} assume no próximo turno.` : 'Sem sucessor disponível.'}`,
+            ? `${row.displayName} caiu por limite (429) na tarefa “${nextTask.title}” e passou o bastão para ${designatedAgent?.displayName ?? 'a fila de espera'}. Nada foi perdido.`
+            : retrySameAgent
+              ? `${row.displayName} falhou na tarefa “${nextTask.title}” com erro de qualidade: ${translateErrorCode(code)}${detailSuffix} Ele tenta de novo com o erro exato no próximo turno.`
+              : `${row.displayName} falhou na tarefa “${nextTask.title}”: ${translateErrorCode(code)}${detailSuffix}${persistent ? ' Ele foi pausado automaticamente.' : ''} ${designatedAgent ? `${designatedAgent.displayName} assume no próximo turno.` : 'Sem sucessor disponível.'}`,
           tag: 'bastao',
         },
       ],
       pedidos: null,
       retryable: transientRetryAfter !== null ? { retryAfterSeconds: transientRetryAfter } : null,
+      // Retry de qualidade (Fase 1, item 1): o laço continua sozinho
+      // para o retry do mesmo agente (ou para a subida, quando o retry
+      // já foi usado). Indisponibilidade não marca: o laço para e a
+      // usuária toca em Executar, como antes.
+      continueWithSuccessor:
+        qualityDesignation !== null && designatedAgent !== null ? true : undefined,
+      qualityRetry: retrySameAgent ? true : undefined,
     };
   }
 
@@ -1519,6 +1587,52 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
       ? null
       : selectNextAvailableAgent(contexts, nextTask.requiredCapabilities, row.id, now);
     const successor = successorCtx ? agents.find((a) => a.id === successorCtx.id) : null;
+    // Fase 1, item 1: resposta inválida é falha de QUALIDADE — o MESMO
+    // agente tenta de novo uma vez com o erro exato e o resumo do que ele
+    // mesmo tentou. Só depois sobe para o próximo. O resumo vem do
+    // checkpoint parseado (quando parseou) ou da resposta bruta (quando
+    // nem o JSON veio).
+    const triedSummary =
+      parsed && isRecord(parsed) && isRecord(parsed.checkpoint)
+        ? [
+            typeof parsed.checkpoint.approach_strategy === 'string' &&
+            parsed.checkpoint.approach_strategy.trim()
+              ? `tentou: ${String(parsed.checkpoint.approach_strategy).trim().slice(0, 200)}`
+              : '',
+            Array.isArray(parsed.checkpoint.completed) &&
+            parsed.checkpoint.completed.length > 0
+              ? `disse ter feito: ${(parsed.checkpoint.completed as unknown[])
+                  .filter((c): c is string => typeof c === 'string')
+                  .join('; ')
+                  .slice(0, 200)}`
+              : '',
+          ]
+            .filter(Boolean)
+            .join(' — ')
+        : result.text
+          ? `resposta bruta: ${result.text.slice(0, 200)}`
+          : '';
+    const qualityErrorDetail = triedSummary
+      ? `${validated.error} ${triedSummary}`
+      : validated.error;
+    const qualityDesignation = blocked
+      ? null
+      : designateQualityNext(
+          contexts,
+          nextTask.requiredCapabilities,
+          nextTask,
+          row.id,
+          qualityErrorDetail,
+          successor?.id ?? null,
+          now
+        );
+    const retrySameAgent = qualityDesignation?.retrySameAgent === true;
+    const designatedAgentId = blocked
+      ? null
+      : (qualityDesignation?.designatedAgentId ?? null);
+    const designatedAgent = designatedAgentId
+      ? agents.find((a) => a.id === designatedAgentId) ?? null
+      : null;
     const synced = syncStateAgents(
       state,
       agents,
@@ -1540,11 +1654,17 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
               attemptCount,
               status: blocked
                 ? ('blocked_user' as const)
-                : successor
+                : designatedAgent
                   ? ('assigned' as const)
                   : ('pending' as const),
-              assignedAgentId: successor?.id ?? null,
+              assignedAgentId: designatedAgent?.id ?? null,
               lastFailureSource: 'game_assertion' as const,
+              qualityRetryUsed: blocked
+                ? false
+                : (qualityDesignation?.qualityRetryUsed ?? false),
+              lastQualityError: blocked
+                ? null
+                : (qualityDesignation?.lastQualityError ?? null),
             }
           : t
       ),
@@ -1566,22 +1686,28 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
       state: nextState,
       message: blocked
         ? `A tarefa “${nextTask.title}” travou após ${nextTask.maxAttempts} tentativas inválidas. Veja o chat de Pedidos.`
-        : `Resposta inválida de ${row.displayName} (${validated.error}). ${successor ? `${successor.displayName} assume — toque em Executar para continuar.` : 'Sem outro agente disponível.'}`,
+        : retrySameAgent
+          ? `Resposta inválida de ${row.displayName} (${validated.error}). Ele tenta de novo com o erro exato.`
+          : `Resposta inválida de ${row.displayName} (${validated.error}). ${designatedAgent ? `${designatedAgent.displayName} assume — toque em Executar para continuar.` : 'Sem outro agente disponível.'}`,
       equipe: [
         {
           agentId: row.id,
           authorName: row.displayName,
-          content: `Resposta inválida de ${row.displayName} na tarefa “${nextTask.title}”: ${validated.error} ${successor ? `${successor.displayName} assume com a nota do antecessor.` : 'Sem sucessor.'}`,
+          content: retrySameAgent
+            ? `Resposta inválida de ${row.displayName} na tarefa “${nextTask.title}”: ${validated.error} Ele tenta de novo com o erro exato.`
+            : `Resposta inválida de ${row.displayName} na tarefa “${nextTask.title}”: ${validated.error} ${designatedAgent ? `${designatedAgent.displayName} assume com a nota do antecessor.` : 'Sem sucessor.'}`,
           tag: 'risco',
         },
       ],
       pedidos: blocked
         ? `A tarefa “${nextTask.title}” travou após ${nextTask.maxAttempts} tentativas (respostas inválidas). Me diga como quer seguir — posso tentar outra abordagem ou simplificar a tarefa.`
         : null,
-      // Resposta inválida com sucessor (F7): o laço continua sozinho —
-      // o próximo agente assume sem esperar toque manual. Bloqueada ou
-      // sem sucessor, não marca: o laço para e a usuária decide.
-      continueWithSuccessor: !blocked && successor !== null,
+      // Resposta inválida (F7): o laço continua sozinho — com o MESMO
+      // agente (retry de qualidade) ou com o sucessor (subida, quando o
+      // retry já foi usado). Bloqueada ou sem sucessor, não marca: o
+      // laço para e a usuária decide.
+      continueWithSuccessor: !blocked && designatedAgent !== null,
+      qualityRetry: retrySameAgent ? true : undefined,
     };
   }
 
@@ -1718,7 +1844,15 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
     ),
     tasks: state.tasks.map((t) =>
       t.id === nextTask.id
-        ? { ...t, status: 'validating' as const, assignedAgentId: row.id }
+        ? {
+            ...t,
+            status: 'validating' as const,
+            assignedAgentId: row.id,
+            // O turno deu certo: o episódio de falha fecha (a flag e o
+            // erro exato não valem mais para a próxima falha).
+            qualityRetryUsed: false,
+            lastQualityError: null,
+          }
         : t
     ),
     files: updatedFiles,

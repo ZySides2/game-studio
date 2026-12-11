@@ -91,6 +91,8 @@ function applyReviewActions(
     maxHarnessFailures: 2,
     lastFailureSource: 'none',
     requireStrategyChange: false,
+    qualityRetryUsed: false,
+    lastQualityError: null,
   });
   for (const a of actions.slice(0, 3)) {
     if (a.type === 'add' && typeof a.title === 'string' && a.title.trim()) {

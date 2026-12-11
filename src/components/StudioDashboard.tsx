@@ -533,6 +533,8 @@ export function StudioDashboard({
       // (máx. 3 por tarefa), então não há giro infinito.
       const continueWithSuccessor =
         (data as { continueWithSuccessor?: boolean }).continueWithSuccessor === true;
+      const qualityRetry =
+        (data as { qualityRetry?: boolean }).qualityRetry === true;
       if (continueWithSuccessor && effectiveState && isAutoContinueOn(effectiveState)) {
         if (autoTurnCountRef.current >= AUTO_CONTINUE_MAX) {
           stopAutoLoop();
@@ -540,8 +542,19 @@ export function StudioDashboard({
           setBanner(AUTO_PAUSE_MESSAGE);
           return;
         }
-        setBanner('Resposta inválida — o próximo agente assume sozinho.');
-        setWorkingNote('Resposta inválida — próximo agente assume…');
+        // Retry de qualidade (Fase 1, item 1): o MESMO agente tenta de
+        // novo com o erro exato — o banner diz isso, em vez de "o próximo
+        // agente assume".
+        setBanner(
+          qualityRetry
+            ? 'Resposta inválida — o mesmo agente tenta de novo com o erro exato.'
+            : 'Resposta inválida — o próximo agente assume sozinho.'
+        );
+        setWorkingNote(
+          qualityRetry
+            ? 'Resposta inválida — mesmo agente tenta de novo…'
+            : 'Resposta inválida — próximo agente assume…'
+        );
         scheduleAutoTurn();
         return;
       }
@@ -648,12 +661,14 @@ export function StudioDashboard({
       );
       return;
     }
-    // Teste REPROVOU (a tarefa voltou para assigned/pending, com o bastão
-    // para o próximo agente): o laço continua sozinho — o próximo agente
-    // assume sem esperar toque manual (segunda rodada, F7). O teto de 3
-    // tentativas por tarefa e o de 8 turnos por sessão continuam valendo:
-    // a reprovação queima uma tentativa e, ao esgotar, a tarefa pausa
-    // (blocked_user) e o laço para como acima.
+    // Teste REPROVOU (a tarefa voltou para assigned/pending): o laço
+    // continua sozinho — com o MESMO agente (retry de qualidade, Fase 1,
+    // item 1) ou com o próximo agente (subida, quando o retry já foi
+    // usado; segunda rodada, F7). O teto de 3 tentativas por tarefa e o
+    // de 8 turnos por sessão continuam valendo: a reprovação queima uma
+    // tentativa e, ao esgotar, a tarefa pausa (blocked_user) e o laço
+    // para como acima. O retry é do mesmo agente quando o servidor
+    // manteve o assignedAgentId de quem enviou o código.
     if (!isAutoContinueOn(newState)) {
       stopAutoLoop();
       setBanner('O teste reprovou o jogo — continuação automática pausada. Veja a Equipe.');
@@ -665,8 +680,19 @@ export function StudioDashboard({
       setBanner(AUTO_PAUSE_MESSAGE);
       return;
     }
-    setBanner(`O teste reprovou “${task.title}” — o próximo agente assume sozinho.`);
-    setWorkingNote('Teste reprovou — próximo agente assume…');
+    const submittingAgentId = validatingTaskRef.current?.assignedAgentId ?? null;
+    const sameAgentRetry =
+      submittingAgentId !== null && task.assignedAgentId === submittingAgentId;
+    setBanner(
+      sameAgentRetry
+        ? `O teste reprovou “${task.title}” — o mesmo agente tenta de novo com o erro exato.`
+        : `O teste reprovou “${task.title}” — o próximo agente assume sozinho.`
+    );
+    setWorkingNote(
+      sameAgentRetry
+        ? 'Teste reprovou — mesmo agente tenta de novo…'
+        : 'Teste reprovou — próximo agente assume…'
+    );
     scheduleAutoTurn();
   }
 

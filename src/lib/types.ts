@@ -37,6 +37,10 @@ export interface ProjectTask {
   maxHarnessFailures: number;
   lastFailureSource: 'none' | 'game_runtime' | 'game_assertion' | 'harness_error';
   requireStrategyChange: boolean;
+  /** Retry de qualidade já usado neste episódio de falha (Fase 1, item 1): o mesmo agente já tentou de novo uma vez com o erro exato. Ausente = false (tarefas antigas). */
+  qualityRetryUsed?: boolean;
+  /** Erro exato da última falha de qualidade, para o prompt do retry (máx. ~600 caracteres). Ausente = null. */
+  lastQualityError?: string | null;
 }
 
 export interface AgentInfo {

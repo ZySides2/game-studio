@@ -126,5 +126,6 @@ Deno.serve(async (req) => {
     version: res.version,
     retryable: res.retryable ?? null,
     continueWithSuccessor: (res.continueWithSuccessor as boolean | undefined) ?? false,
+    qualityRetry: (res.qualityRetry as boolean | undefined) ?? false,
   });
 });

@@ -183,6 +183,8 @@ function toProjectTasks(drafts: PlanTaskDraft[], state: StudioProjectState): Pro
       maxHarnessFailures: 2,
       lastFailureSource: 'none' as const,
       requireStrategyChange: false,
+      qualityRetryUsed: false,
+      lastQualityError: null,
     };
   });
 }

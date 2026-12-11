@@ -14,6 +14,7 @@
  *   tarefa pedem input (teclado/setas).
  */
 import { selectNextAvailableAgent, type AgentContext } from '@/lib/state-machine/task-state-machine';
+import { designateQualityNext } from '@/lib/live/failure-class';
 import { LOOP_CRITERIA_RE } from '@/lib/harness/bundler';
 import type { StudioProjectState } from '@/lib/types';
 import type { EquipeTag } from '@/lib/chat/project';
@@ -70,6 +71,24 @@ function validCover(dataUrl: string | null | undefined): string | null {
   if (!dataUrl.startsWith('data:image/jpeg;base64,')) return null;
   if (dataUrl.length > MAX_COVER_CHARS) return null;
   return dataUrl;
+}
+
+/**
+ * Erro exato do relatório do harness, para o retry de qualidade (Fase 1,
+ * item 1): as linhas de erro dos logs (máx. 3, ~600 caracteres) — o mesmo
+ * padrão de `lastFailureDetail` no turno, mas aqui o checkpoint ainda não
+ * foi atualizado no estado, então o detalhe vem do relatório direto.
+ */
+function qualityErrorFromReport(
+  failureSource: HarnessFailureSource,
+  logs: string[]
+): string {
+  const isErrorLine = (l: string) =>
+    /uncaught|typeerror|referenceerror|syntaxerror|rangeerror|veto|error/i.test(l);
+  const picked = logs.filter(isErrorLine).slice(0, 3);
+  const shown = picked.length > 0 ? picked : logs.slice(0, 2);
+  const detail = shown.join(' | ').slice(0, 600);
+  return detail ? `${failureSource}: ${detail}` : failureSource;
 }
 
 export function decideHarness(
@@ -311,7 +330,11 @@ export function decideHarness(
     };
   }
 
-  // Falha real do código do jogo.
+  // Falha real do código do jogo — QUALIDADE (Fase 1, item 1): o MESMO
+  // agente tenta de novo uma vez com o erro exato. Só depois sobe para o
+  // próximo. O erro exato vem dos logs deste relatório (o checkpoint
+  // ainda não foi atualizado no estado, então `lastFailureDetail` não o
+  // veria aqui).
   const attemptCount = task.attemptCount + 1;
   const contexts = contextsFromState(state);
   const blocked = attemptCount >= task.maxAttempts;
@@ -322,6 +345,25 @@ export function decideHarness(
       selectNextAvailableAgent(contexts, task.requiredCapabilities, null, new Date()));
   const successor = successorCtx
     ? state.agents.find((a) => a.id === successorCtx.id)
+    : null;
+  const qualityErrorDetail = qualityErrorFromReport(failureSource, logs);
+  const qualityDesignation = blocked
+    ? null
+    : designateQualityNext(
+        contexts,
+        task.requiredCapabilities,
+        task,
+        checkpoint.agentId,
+        qualityErrorDetail,
+        successor?.id ?? null,
+        new Date()
+      );
+  const retrySameAgent = qualityDesignation?.retrySameAgent === true;
+  const designatedAgentId = blocked
+    ? null
+    : (qualityDesignation?.designatedAgentId ?? null);
+  const designatedAgent = designatedAgentId
+    ? state.agents.find((a) => a.id === designatedAgentId)
     : null;
   const nextState = withTestResult(
     {
@@ -338,10 +380,16 @@ export function decideHarness(
               lastFailureSource: failureSource,
               status: blocked
                 ? ('blocked_user' as const)
-                : successor
+                : designatedAgent
                   ? ('assigned' as const)
                   : ('pending' as const),
-              assignedAgentId: successor?.id ?? null,
+              assignedAgentId: designatedAgent?.id ?? null,
+              qualityRetryUsed: blocked
+                ? false
+                : (qualityDesignation?.qualityRetryUsed ?? false),
+              lastQualityError: blocked
+                ? null
+                : (qualityDesignation?.lastQualityError ?? null),
             }
           : t
       ),
@@ -365,14 +413,18 @@ export function decideHarness(
     state: nextState,
     message: blocked
       ? `A tarefa “${task.title}” falhou no teste ${attemptCount}x. Veja o chat de Pedidos.`
-      : `O teste reprovou a tarefa “${task.title}” (${failureSource}). ${successor ? `${successor.displayName} assume${requireStrategyChange ? ' com outra abordagem' : ''} — toque em Executar para continuar.` : 'Sem outro agente disponível.'}`,
+      : retrySameAgent
+        ? `O teste reprovou a tarefa “${task.title}” (${failureSource}). ${agentName} tenta de novo com o erro exato.`
+        : `O teste reprovou a tarefa “${task.title}” (${failureSource}). ${designatedAgent ? `${designatedAgent.displayName} assume${requireStrategyChange ? ' com outra abordagem' : ''} — toque em Executar para continuar.` : 'Sem outro agente disponível.'}`,
     equipe: [
       {
         agentId: checkpoint.agentId,
         authorName: agentName,
         content: blocked
           ? `O teste reprovou “${task.title}” pela ${attemptCount}ª vez (${failureSource}). A tarefa pausou e aguarda a usuária.`
-          : `O teste reprovou “${task.title}” (${failureSource}). ${successor ? `${successor.displayName} assume${requireStrategyChange ? ' com outra abordagem' : ''}.` : 'Sem sucessor disponível.'}`,
+          : retrySameAgent
+            ? `O teste reprovou “${task.title}” (${failureSource}). ${agentName} tenta de novo com o erro exato.`
+            : `O teste reprovou “${task.title}” (${failureSource}). ${designatedAgent ? `${designatedAgent.displayName} assume${requireStrategyChange ? ' com outra abordagem' : ''}.` : 'Sem sucessor disponível.'}`,
         tag: requireStrategyChange ? 'estrategia' : 'teste_falhou',
       },
     ],
