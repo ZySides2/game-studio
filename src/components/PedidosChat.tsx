@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { Send, Loader2, User, Bot } from 'lucide-react';
+import { Send, Loader2, User, Bot, Play } from 'lucide-react';
 import type { ProjectMessageRow } from '@/lib/chat/project';
 import { postAi } from '@/lib/ai-backend';
+import { isApprovalMessage } from '@/lib/live/approval';
 
 interface Props {
   projectId: string;
@@ -11,9 +12,15 @@ interface Props {
   onPlanDone?: () => void;
   /** Avisa a página que algo está trabalhando (mostra no cabeçalho). */
   onWorkingChange?: (note: string | null) => void;
+  /** Há tarefas pendentes para construir (mostra o botão "Começar a construir"). */
+  hasPendingTasks?: boolean;
+  /** Um turno está rodando ou aguardando o teste (esconde o botão). */
+  turnRunning?: boolean;
+  /** Dispara o primeiro turno (o início automático e o botão usam isto). */
+  onStartBuild?: () => void;
 }
 
-export function PedidosChat({ projectId, refreshKey, onPlanDone, onWorkingChange }: Props) {
+export function PedidosChat({ projectId, refreshKey, onPlanDone, onWorkingChange, hasPendingTasks, turnRunning, onStartBuild }: Props) {
   const [messages, setMessages] = useState<ProjectMessageRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -58,7 +65,10 @@ export function PedidosChat({ projectId, refreshKey, onPlanDone, onWorkingChange
     setSending(true);
     setSendError(null);
     setDraft('');
-    onWorkingChange?.('Planejando…');
+    // "Sim / aprovo / pode começar" não planeja nada: é a ordem de
+    // construir — o servidor devolve a ação e o turno dispara sozinho.
+    const isApproval = isApprovalMessage(content);
+    onWorkingChange?.(isApproval ? 'Começando a construir…' : 'Planejando…');
     // Mensagem otimista da usuária enquanto o planejador trabalha.
     const optimistic: ProjectMessageRow = {
       id: `local-${Date.now()}`,
@@ -97,7 +107,19 @@ export function PedidosChat({ projectId, refreshKey, onPlanDone, onWorkingChange
       if (reload.ok) setMessages((reloaded.messages ?? []) as ProjectMessageRow[]);
       // O plano existe no servidor: atualiza tarefas e agentes da página.
       onPlanDone?.();
-      // Rodada de revisão: outra IA questiona o plano e posta na Equipe.
+      const action = (data as { action?: string | null }).action ?? null;
+      // Aprovação: o servidor não planejou nada — dispara o turno com as
+      // tarefas pendentes (ou avisa que não há nada para construir).
+      if (action === 'start_turn') {
+        onStartBuild?.();
+        return;
+      }
+      if (action === 'no_tasks') {
+        return;
+      }
+      // Rodada de revisão: outra IA corrige o plano e APLICA os ajustes
+      // (não pergunta nada). O turno só começa depois dela — se ela
+      // falhar, o plano continua valendo e o turno começa mesmo assim.
       setReviewing(true);
       onWorkingChange?.('Outra IA revisando o plano…');
       try {
@@ -107,13 +129,24 @@ export function PedidosChat({ projectId, refreshKey, onPlanDone, onWorkingChange
           {
             projectId,
             plannerAgentId: (data as { agentId?: string | null }).agentId ?? null,
+            request: content,
           },
-          { signal: AbortSignal.timeout(7000) },
+          { signal: AbortSignal.timeout(60000) },
         );
       } catch {
         /* a revisão é um extra; o plano continua valendo */
       } finally {
         setReviewing(false);
+      }
+      // A revisão pode ter mudado as tarefas: recarrega antes de começar.
+      onPlanDone?.();
+      // Início automático: o plano criou tarefas, então o primeiro turno
+      // dispara sozinho — sem tocar em "Executar Próximo Turno" e sem
+      // depender do "Continuar sozinho". A continuação automática assume
+      // os turnos seguintes.
+      const newTasks = (data as { tasks?: unknown[] }).tasks;
+      if (Array.isArray(newTasks) && newTasks.length > 0) {
+        onStartBuild?.();
       }
     } catch {
       setSendError('Sem conexão. Tente de novo.');
@@ -186,6 +219,22 @@ export function PedidosChat({ projectId, refreshKey, onPlanDone, onWorkingChange
       )}
       {sendError && (
         <p className="py-1 text-xs text-danger">{sendError}</p>
+      )}
+
+      {hasPendingTasks && !turnRunning && !sending && (
+        <div className="mb-3">
+          <button
+            type="button"
+            onClick={() => onStartBuild?.()}
+            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-neon-cyan to-neon-violet px-4 py-3 text-sm font-bold text-base hover:opacity-90"
+          >
+            <Play className="h-4 w-4" />
+            Começar a construir
+          </button>
+          <p className="mt-1.5 text-center text-[11px] text-muted">
+            As IAs constroem as tarefas pendentes até terminar.
+          </p>
+        </div>
       )}
 
       <div className="flex items-end gap-2 border-t border-line pt-3">

@@ -166,12 +166,15 @@ export function StudioDashboard({
 
   // --- Continuação automática (só em projeto salvo + modo live) ---
   // O laço é client-side: turno → harness aprova → próximo turno sozinho,
-  // até 8 turnos por sessão (o contador zera ao recarregar a página). Não
-  // há início automático ao carregar a página: o laço só começa após uma
-  // aprovação do harness (handleHarnessDone). A preferência vive em
-  // localStorage por jogo (`auto-continue:<projectId>`); sem escolha
-  // registrada, o padrão é LIGADO quando o jogo já tem ao menos uma tarefa
-  // concluída (o primeiro turno já teve sucesso).
+  // até 8 turnos por sessão (o contador zera ao recarregar a página). O
+  // laço começa de três jeitos: (1) início automático após um plano ou
+  // uma aprovação no Pedidos (handleStartBuild), (2) botão "Começar a
+  // construir" na aba Pedidos, (3) o botão manual "Executar Próximo
+  // Turno" seguido de uma aprovação do harness. Não há início automático
+  // ao carregar a página: abrir o jogo para olhar não dispara trabalho.
+  // A preferência vive em localStorage por jogo (`auto-continue:<projectId>`);
+  // sem escolha registrada, o padrão é LIGADO quando o jogo já tem ao
+  // menos uma tarefa concluída (o primeiro turno já teve sucesso).
   const AUTO_CONTINUE_MAX = 8;
   const AUTO_CONTINUE_DELAY_MS = 1500;
   const AUTO_PAUSE_MESSAGE =
@@ -280,6 +283,10 @@ export function StudioDashboard({
     action: 'run_next_turn' | 'simulate_429' | 'simulate_85_handoff',
     opts?: { auto?: boolean }
   ) {
+    // Guarda contra disparo duplo (início automático + toque manual ao
+    // mesmo tempo): o ref é síncrono, o estado `loading` não é.
+    if (loadingRef.current) return;
+    loadingRef.current = true;
     const isAuto = opts?.auto === true;
     // O teto de 8 conta turnos automáticos DISPARADOS (manual não conta).
     const turnNumber = isAuto ? autoTurnCountRef.current + 1 : 0;
@@ -345,9 +352,41 @@ export function StudioDashboard({
         stopAutoLoop();
       }
     } finally {
+      loadingRef.current = false;
       setLoading(false);
       if (!isAuto) setWorkingNote(null);
     }
+  }
+
+  /**
+   * "Manda começar": dispara o primeiro turno com as tarefas pendentes e
+   * liga a continuação automática para o laço encadear o resto. É o
+   * início automático (após um plano ou uma aprovação) e o botão
+   * "Começar a construir" — os dois usam este caminho. Recarrega o
+   * estado do servidor antes de decidir, para não usar uma lista de
+   * tarefas velha (o plano acabou de criar tarefas novas).
+   */
+  async function handleStartBuild() {
+    if (!projectId || runtimeMode !== 'live') return;
+    if (loadingRef.current) return;
+    const fresh = (await reloadFromServer()) ?? stateRef.current;
+    if (fresh.tasks.some((t) => t.status === 'validating')) return;
+    const hasPending = fresh.tasks.some(
+      (t) => t.status === 'pending' || t.status === 'assigned'
+    );
+    if (!hasPending) {
+      setBanner('Não há tarefas pendentes para construir.');
+      return;
+    }
+    // Liga a continuação automática: o botão/início é um pedido explícito
+    // de construir até terminar — a usuária pode desligar para parar.
+    setAutoContinueOverride(true);
+    try {
+      window.localStorage.setItem(`auto-continue:${projectId}`, 'on');
+    } catch {
+      /* a preferência é um extra; o laço segue o estado em memória */
+    }
+    await triggerTurn('run_next_turn');
   }
 
   async function handleHarnessDone() {
@@ -655,6 +694,11 @@ export function StudioDashboard({
                 refreshKey={chatRefresh}
                 onPlanDone={() => void handlePlanDone()}
                 onWorkingChange={setWorkingNote}
+                hasPendingTasks={state.tasks.some(
+                  (t) => t.status === 'pending' || t.status === 'assigned'
+                )}
+                turnRunning={loading || !!validatingTask}
+                onStartBuild={() => void handleStartBuild()}
               />
             ) : (
               <p className="text-sm text-muted">
