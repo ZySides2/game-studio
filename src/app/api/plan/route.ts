@@ -34,5 +34,7 @@ export async function POST(req: NextRequest) {
     tasks: result.tasks,
     summary: result.summary,
     agentName: result.agentName,
+    action: result.action ?? null,
+    pendingCount: result.pendingCount ?? 0,
   });
 }

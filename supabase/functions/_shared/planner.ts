@@ -34,6 +34,8 @@ import {
 } from './adapters.ts';
 import type { ProjectTask, StudioProjectState } from './types.ts';
 import { insertProjectMessage } from './chat-project.ts';
+import { normalizeTitleKey, titlesSimilar } from './title-keys.ts';
+import { isApprovalMessage } from './approval.ts';
 
 type UserClient = EdgeUserCtx;
 
@@ -92,10 +94,11 @@ export function validatePlan(raw: unknown): { tasks: PlanTaskDraft[] } | { error
       return { error: `A tarefa ${i + 1} está sem título válido.` };
     }
     const title = (t.title as string).trim();
-    if (titles.has(title.toLowerCase())) {
+    const titleKey = normalizeTitleKey(title);
+    if (titles.has(titleKey)) {
       return { error: `Há duas tarefas com o mesmo título (“${title}”).` };
     }
-    titles.add(title.toLowerCase());
+    titles.add(titleKey);
     // Modelos menores (ex.: Groq 20b) às vezes devolvem campos frouxos —
     // critério vazio, contrato ausente, depends_on inválido. Em vez de
     // jogar o plano inteiro fora (e o pedido falhar), normaliza o que dá
@@ -145,14 +148,17 @@ export function validatePlan(raw: unknown): { tasks: PlanTaskDraft[] } | { error
 function toProjectTasks(drafts: PlanTaskDraft[], state: StudioProjectState): ProjectTask[] {
   const baseOrder =
     state.tasks.reduce((m, t) => Math.max(m, t.sequenceOrder), 0) + 1;
-  // Um pedido repetido não duplica as tarefas: ignora títulos que já
-  // existem no jogo (a usuária mandou o mesmo pedido duas vezes seguidas).
-  const existingTitles = new Set(
-    state.tasks.map((t) => t.title.trim().toLowerCase())
-  );
-  const kept = drafts
-    .map((d, i) => ({ d, i }))
-    .filter(({ d }) => !existingTitles.has(d.title.trim().toLowerCase()));
+  // Um pedido repetido não duplica as tarefas: ignora rascunhos cujo
+  // título já existe no jogo — igual OU parecido (o dedupe exato já foi
+  // enganado por um hífen unicode: "On‑screen" vs "On-screen"). Vale
+  // também dentro do próprio plano.
+  const kept: { d: PlanTaskDraft; i: number }[] = [];
+  for (let i = 0; i < drafts.length; i++) {
+    const d = drafts[i]!;
+    if (state.tasks.some((t) => titlesSimilar(t.title, d.title))) continue;
+    if (kept.some((k) => titlesSimilar(k.d.title, d.title))) continue;
+    kept.push({ d, i });
+  }
   const keptIndices = new Set(kept.map((k) => k.i));
   const ids = new Map(kept.map((k) => [k.i, `task-${crypto.randomUUID().slice(0, 8)}`]));
   return kept.map(({ d, i }, j) => {
@@ -268,6 +274,194 @@ export interface PlannerFlowResult {
   agentId?: string | null;
   error?: string;
   status?: number;
+  /** 'start_turn': a mensagem era uma aprovação e há tarefas pendentes — o cliente dispara o turno. 'no_tasks': aprovação sem nada pendente. */
+  action?: 'start_turn' | 'no_tasks';
+  pendingCount?: number;
+  /** Resumo curto do debate (dois planejadores em paralelo), para a Equipe. */
+  debateNote?: string;
+}
+
+interface PlanAttemptSuccess {
+  ok: true;
+  agent: AgentWithUsage;
+  drafts: PlanTaskDraft[];
+}
+
+interface PlanAttemptFailure {
+  ok: false;
+  agent: AgentWithUsage;
+  failure: { name: string; message: string };
+  persistentNote?: string;
+  /** Segredo de criptografia ausente: falha de configuração, não do agente. */
+  fatal503?: boolean;
+}
+
+type PlanAttempt = PlanAttemptSuccess | PlanAttemptFailure;
+
+/**
+ * Uma tentativa de planejamento com um agente: chama o modelo, valida o
+ * plano e devolve os rascunhos (sem gravar nada). Os efeitos colaterais
+ * de cada tentativa (evento de uso, cooldown, pausa automática) ficam
+ * aqui, para o debate em paralelo poder rodar duas tentativas ao mesmo
+ * tempo sem compartilhar estado mutável.
+ */
+async function attemptPlan(
+  ctx: UserClient,
+  projectId: string,
+  state: StudioProjectState,
+  trimmed: string,
+  agent: AgentWithUsage,
+  timeoutMs: number,
+): Promise<PlanAttempt> {
+  const { supabase, user } = ctx;
+  let row: AgentRow | null;
+  try {
+    row = await getAgentWithKey(supabase, agent.id);
+  } catch {
+    row = null;
+  }
+  if (!row) {
+    return { ok: false, agent, failure: { name: agent.displayName, message: 'Agente não encontrado.' } };
+  }
+  let apiKey: string;
+  try {
+    apiKey = await decryptApiKey(row.apiKeyEnc);
+  } catch (error) {
+    if (error instanceof KeysSecretMissingError) {
+      return { ok: false, agent, failure: { name: row.displayName, message: error.message }, fatal503: true };
+    }
+    return { ok: false, agent, failure: { name: row.displayName, message: 'Não consegui ler a chave salva deste agente.' } };
+  }
+  const config: AgentConfig = {
+    id: row.id,
+    displayName: row.displayName,
+    providerKind: row.providerKind,
+    baseUrl: row.baseUrl,
+    modelName: row.modelName,
+    apiKey,
+  };
+  const { system, user: userPrompt } = buildPlanPrompt(state, trimmed);
+  let result;
+  try {
+    result = await invoke(config, {
+      system,
+      messages: [{ role: 'user', content: userPrompt }],
+      maxOutputTokens: 4096,
+      lowThinking: true,
+      jsonSchema: PLAN_JSON_SCHEMA,
+      timeoutMs,
+    });
+  } catch (error) {
+    const code = errorCodeOf(error);
+    await recordUsageEvent(supabase, {
+      ownerId: user.id,
+      agentId: row.id,
+      agentName: row.displayName,
+      providerKind: row.providerKind,
+      modelName: row.modelName,
+      projectId,
+      kind: 'planejador',
+      inputTokens: 0,
+      outputTokens: 0,
+      costUsd: null,
+      ok: false,
+      errorCode: code,
+    });
+    if (error && typeof error === 'object' && 'retryAfterSeconds' in error) {
+      const seconds = (error as { retryAfterSeconds: number }).retryAfterSeconds ?? 60;
+      await updateAgent(supabase, row.id, {
+        cooldownUntil: new Date(Date.now() + seconds * 1000).toISOString(),
+      });
+    }
+    const reason = translateErrorCode(code);
+    let persistentNote: string | undefined;
+    // Erro persistente (sem créditos, chave inválida, modelo inexistente)
+    // não se resolve sozinho: pausa o agente para ele não ser o primeiro
+    // escolhido em todo plano e falhar sempre. Reative na aba APIs depois
+    // de resolver (ex.: recarregar créditos).
+    const persistentReason = PERSISTENT_PLANNER_REASON[code];
+    if (persistentReason) {
+      try {
+        await updateAgent(supabase, row.id, { isEnabled: false });
+        persistentNote = `${row.displayName} foi pausado automaticamente (${persistentReason}).`;
+      } catch {
+        /* a pausa é um detalhe; o debate continua */
+      }
+    }
+    // Timeout: o provedor estava lento. Cooldown curto (5 min) para o
+    // próximo pedido não tentar ele primeiro de novo (falhas não somam
+    // tokens, então ele ficaria em 0% para sempre).
+    if (code === 'timeout') {
+      try {
+        await updateAgent(supabase, row.id, {
+          cooldownUntil: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+        });
+      } catch {
+        /* o debate continua mesmo sem o cooldown */
+      }
+    }
+    return { ok: false, agent, failure: { name: row.displayName, message: reason }, persistentNote };
+  }
+  await recordUsageEvent(supabase, {
+    ownerId: user.id,
+    agentId: row.id,
+    agentName: row.displayName,
+    providerKind: row.providerKind,
+    modelName: row.modelName,
+    projectId,
+    kind: 'planejador',
+    inputTokens: result.usage.inputTokens,
+    outputTokens: result.usage.outputTokens,
+    costUsd: computeCostUsd(
+      result.usage.inputTokens,
+      result.usage.outputTokens,
+      row.priceInPer1m,
+      row.priceOutPer1m,
+    ),
+    ok: true,
+  });
+
+  let parsed: unknown;
+  try {
+    parsed = extractJson(result.text);
+  } catch {
+    return { ok: false, agent, failure: { name: row.displayName, message: 'O planejador não respondeu em JSON válido.' } };
+  }
+  const validated = validatePlan(parsed);
+  if ('error' in validated) {
+    return { ok: false, agent, failure: { name: row.displayName, message: `Plano inválido: ${validated.error}` } };
+  }
+  return { ok: true, agent, drafts: validated.tasks };
+}
+
+/**
+ * Fusão dos planos do debate: une as tarefas dos dois planejadores,
+ * tirando as duplicadas (título igual ou parecido) e ficando com a
+ * versão mais completa quando há duas do mesmo assunto. Corta no
+ * máximo de tarefas por plano.
+ */
+function mergePlanDrafts(plans: PlanTaskDraft[][]): { drafts: PlanTaskDraft[]; duplicatesRemoved: number } {
+  const merged: PlanTaskDraft[] = [];
+  let duplicatesRemoved = 0;
+  for (const drafts of plans) {
+    for (const d of drafts) {
+      const idx = merged.findIndex((m) => titlesSimilar(m.title, d.title));
+      if (idx >= 0) {
+        duplicatesRemoved++;
+        const existing = merged[idx]!;
+        if (
+          d.acceptanceCriteria.length > existing.acceptanceCriteria.length ||
+          (d.acceptanceCriteria.length === existing.acceptanceCriteria.length &&
+            d.description.length > existing.description.length)
+        ) {
+          merged[idx] = d;
+        }
+        continue;
+      }
+      merged.push(d);
+    }
+  }
+  return { drafts: merged.slice(0, MAX_TASKS_PER_PLAN), duplicatesRemoved };
 }
 
 /**
@@ -302,6 +496,20 @@ export async function runPlannerFlow(
   }
 
   const res = await runOnProjectEdge(supabase, projectId, async (state) => {
+    // "Sim / aprovo / pode começar" não é um pedido novo: é a ordem de
+    // construir. Não planeja nada — o cliente dispara o turno com as
+    // tarefas pendentes (ou avisa que não há nada para construir).
+    // Na Edge, o runOnProjectEdge grava o estado mesmo sem mudança
+    // (só sobe a versão); o conteúdo do estado não muda aqui.
+    if (isApprovalMessage(trimmed)) {
+      const pending = state.tasks.filter(
+        (t) => t.status === 'pending' || t.status === 'assigned',
+      );
+      if (pending.length > 0) {
+        return { ok: true as const, state, action: 'start_turn' as const, pendingCount: pending.length };
+      }
+      return { ok: true as const, state, action: 'no_tasks' as const, pendingCount: 0 };
+    }
     const lastDispatchedById = new Map(
       state.agents.map((a) => [a.id, a.lastDispatchedAt] as [string, string | null])
     );
@@ -318,190 +526,93 @@ export async function runPlannerFlow(
       };
     }
     const startedAt = Date.now();
-    const failures: { name: string; message: string }[] = [];
-    const pausedNotes: string[] = [];
-    const attempts = candidates.slice(0, 3);
-    for (let attemptIdx = 0; attemptIdx < attempts.length; attemptIdx++) {
-      const chosen = attempts[attemptIdx] as AgentWithUsage;
-      // Orçamento da função (Edge Functions: teto de 150s): ~140s úteis.
-      // Tentativas intermediárias têm teto de 60s para um provedor lento
-      // não comer tudo e o próximo ainda caber; a última usa o resto
-      // (até 130s). Na Vercel o teto era 4s/8s por causa dos 10s.
-      const remainingMs = 140000 - (Date.now() - startedAt);
-      if (attemptIdx > 0 && remainingMs < 10000) break;
-      const isLast = attemptIdx === attempts.length - 1;
-      const timeoutMs = isLast
-        ? Math.max(10000, Math.min(130000, remainingMs))
-        : Math.max(10000, Math.min(60000, remainingMs));
-      let row: AgentRow | null;
-      try {
-        row = await getAgentWithKey(supabase, chosen.id);
-      } catch {
-        row = null;
-      }
-      if (!row) {
-        failures.push({ name: chosen.displayName, message: 'Agente não encontrado.' });
-        continue;
-      }
-      let apiKey: string;
-      try {
-        apiKey = await decryptApiKey(row.apiKeyEnc);
-      } catch (error) {
-        if (error instanceof KeysSecretMissingError) {
-          return { ok: false as const, error: error.message, status: 503 };
-        }
-        failures.push({ name: row.displayName, message: 'Não consegui ler a chave salva deste agente.' });
-        continue;
-      }
-      const config: AgentConfig = {
-        id: row.id,
-        displayName: row.displayName,
-        providerKind: row.providerKind,
-        baseUrl: row.baseUrl,
-        modelName: row.modelName,
-        apiKey,
-      };
-      const { system, user: userPrompt } = buildPlanPrompt(state, trimmed);
-      let result;
-      try {
-        result = await invoke(config, {
-          system,
-          messages: [{ role: 'user', content: userPrompt }],
-          maxOutputTokens: 4096,
-          lowThinking: true,
-          jsonSchema: PLAN_JSON_SCHEMA,
-          timeoutMs,
-        });
-      } catch (error) {
-        const code = errorCodeOf(error);
-        await recordUsageEvent(supabase, {
-          ownerId: user.id,
-          agentId: row.id,
-          agentName: row.displayName,
-          providerKind: row.providerKind,
-          modelName: row.modelName,
-          projectId,
-          kind: 'planejador',
-          inputTokens: 0,
-          outputTokens: 0,
-          costUsd: null,
-          ok: false,
-          errorCode: code,
-        });
-        if (error && typeof error === 'object' && 'retryAfterSeconds' in error) {
-          const seconds = (error as { retryAfterSeconds: number }).retryAfterSeconds ?? 60;
-          await updateAgent(supabase, row.id, {
-            cooldownUntil: new Date(Date.now() + seconds * 1000).toISOString(),
-          });
-        }
-        const reason = translateErrorCode(code);
-        failures.push({ name: row.displayName, message: reason });
-        // Erro persistente (sem créditos, chave inválida, modelo inexistente)
-        // não se resolve sozinho: pausa o agente para ele não ser o primeiro
-        // escolhido em todo plano e falhar sempre. Reative na aba APIs depois
-        // de resolver (ex.: recarregar créditos).
-        const persistentReason = PERSISTENT_PLANNER_REASON[code];
-        if (persistentReason) {
-          try {
-            await updateAgent(supabase, row.id, { isEnabled: false });
-            pausedNotes.push(`${row.displayName} foi pausado automaticamente (${persistentReason}).`);
-          } catch {
-            /* a pausa é um detalhe; o failover continua */
-          }
-        }
-        // Timeout: o provedor estava lento. Cooldown curto (5 min) para o
-        // próximo pedido não tentar ele primeiro de novo (falhas não somam
-        // tokens, então ele ficaria em 0% para sempre).
-        if (code === 'timeout') {
-          try {
-            await updateAgent(supabase, row.id, {
-              cooldownUntil: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
-            });
-          } catch {
-            /* o failover continua mesmo sem o cooldown */
-          }
-        }
-        // O teto de tempo da próxima tentativa é decidido no topo do loop.
-        continue;
-      }
-      await recordUsageEvent(supabase, {
-        ownerId: user.id,
-        agentId: row.id,
-        agentName: row.displayName,
-        providerKind: row.providerKind,
-        modelName: row.modelName,
-        projectId,
-        kind: 'planejador',
-        inputTokens: result.usage.inputTokens,
-        outputTokens: result.usage.outputTokens,
-        costUsd: computeCostUsd(
-          result.usage.inputTokens,
-          result.usage.outputTokens,
-          row.priceInPer1m,
-          row.priceOutPer1m
-        ),
-        ok: true,
-      });
-
-      let parsed: unknown;
-      try {
-        parsed = extractJson(result.text);
-      } catch {
-        failures.push({ name: row.displayName, message: 'O planejador não respondeu em JSON válido.' });
-        continue;
-      }
-      const validated = validatePlan(parsed);
-      if ('error' in validated) {
-        failures.push({ name: row.displayName, message: `Plano inválido: ${validated.error}` });
-        continue;
-      }
-      // Auto-limpeza: se o jogo já tem tarefas com o mesmo título (plano
-      // duplicado de um pedido repetido), mantém só a primeira de cada —
-      // o epoch #3 ficou com as 8 tarefas duplicadas assim.
-      const seenTitles = new Set<string>();
-      const dedupedTasks = state.tasks.filter((t) => {
-        const key = t.title.trim().toLowerCase();
-        if (seenTitles.has(key)) return false;
-        seenTitles.add(key);
-        return true;
-      });
-      const cleanState = { ...state, tasks: dedupedTasks };
-      const tasks = toProjectTasks(validated.tasks, cleanState);
-      const skippedNote = pausedNotes.length > 0 ? ` ${pausedNotes.join(' ')}` : '';
-      const summary =
-        tasks.length === 0
-          ? `Essas tarefas já existem no jogo — nada de novo para planejar.${skippedNote}`
-          : `Vou fazer isso em ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'}: ${tasks
-              .map((t, i) => `${i + 1}. ${t.title}`)
-              .join('; ')}. Começando pela primeira.${skippedNote}`;
-      const now = new Date().toISOString();
-      const newEvent = {
-        id: `evt-${crypto.randomUUID()}`,
-        taskId: tasks[0]?.id ?? null,
-        agentId: row.id,
-        actorType: 'agent' as const,
-        layer: 'raw' as const,
-        eventType: 'plan_created',
-        summary:
-          tasks.length === 0
-            ? `${row.displayName} revisou o pedido — as tarefas já existiam.`
-            : `${row.displayName} planejou ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'} a partir do pedido.`,
-        createdAt: now,
-      };
-      return {
-        ok: true as const,
-        state: { ...state, tasks: [...dedupedTasks, ...tasks], events: [newEvent, ...state.events] },
-        tasks,
-        summary,
-        agentName: row.displayName,
-        agentId: row.id,
-        message: summary,
-        skippedNote: skippedNote.trim(),
-      };
+    // Debate em paralelo: os dois primeiros candidatos planejam AO MESMO
+    // TEMPO (Promise.all) — cada um propõe um plano e a fusão une os dois
+    // com dedupe. Se só há um candidato, é ele sozinho. A execução
+    // continua sequencial por arquivo (dois agentes não podem escrever o
+    // mesmo arquivo ao mesmo tempo sem quebrar o código).
+    // Orçamento da função (Edge Functions: teto de 150s): ~140s úteis.
+    // As duas tentativas rodam juntas, cada uma com teto de 60s.
+    const remainingMs = 140000 - (Date.now() - startedAt);
+    const timeoutMs = Math.max(10000, Math.min(60000, remainingMs));
+    const planners = candidates.slice(0, 2);
+    const results = await Promise.all(
+      planners.map((agent) => attemptPlan(ctx, projectId, state, trimmed, agent, timeoutMs)),
+    );
+    const successes = results.filter(
+      (r): r is PlanAttemptSuccess => r.ok,
+    );
+    const fatal503 = results.find(
+      (r): r is PlanAttemptFailure => !r.ok && !!r.fatal503,
+    );
+    if (fatal503 && successes.length === 0) {
+      return { ok: false as const, error: fatal503.failure.message, status: 503 };
     }
-    const detail = failures.map((f) => `${f.name}: ${f.message}`).join(' · ');
-    return { ok: false as const, error: `Nenhum agente conseguiu planejar: ${detail}`, status: 502 };
+    if (successes.length === 0) {
+      const detail = results
+        .filter((r): r is PlanAttemptFailure => !r.ok)
+        .map((r) => `${r.failure.name}: ${r.failure.message}`)
+        .join(' · ');
+      return { ok: false as const, error: `Nenhum agente conseguiu planejar: ${detail}`, status: 502 };
+    }
+    const pausedNotes = results
+      .filter((r): r is PlanAttemptFailure => !r.ok && !!r.persistentNote)
+      .map((r) => r.persistentNote as string);
+    const { drafts, duplicatesRemoved } = mergePlanDrafts(
+      successes.map((s) => s.drafts),
+    );
+    // Auto-limpeza: se o jogo já tem tarefas com o mesmo título (plano
+    // duplicado de um pedido repetido), mantém só a primeira de cada —
+    // o epoch #3 ficou com as 8 tarefas duplicadas assim. A comparação
+    // agora é por semelhança (hífen unicode não engana mais).
+    const dedupedTasks: ProjectTask[] = [];
+    for (const t of state.tasks) {
+      if (dedupedTasks.some((kept) => titlesSimilar(kept.title, t.title))) continue;
+      dedupedTasks.push(t);
+    }
+    const cleanState = { ...state, tasks: dedupedTasks };
+    const tasks = toProjectTasks(drafts, cleanState);
+    const lead = successes[0]!.agent;
+    const skippedNote = pausedNotes.length > 0 ? ` ${pausedNotes.join(' ')}` : '';
+    const debateNote =
+      results.length > 1
+        ? successes.length > 1
+          ? ` Debate: ${successes.map((s) => `${s.agent.displayName} propôs ${s.drafts.length}`).join(' e ')} — uni os dois planos em ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'}${duplicatesRemoved > 0 ? ` (${duplicatesRemoved} duplicada(s) removida(s))` : ''}.`
+          : ` Debate: ${results.filter((r) => !r.ok).map((r) => r.agent.displayName).join(' e ')} não conseguiu planejar — segui com o plano do ${lead.displayName}.`
+        : '';
+    const summary =
+      tasks.length === 0
+        ? `Essas tarefas já existem no jogo — nada de novo para planejar.${skippedNote}`
+        : `Vou fazer isso em ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'}: ${tasks
+            .map((t, i) => `${i + 1}. ${t.title}`)
+            .join('; ')}. Começando pela primeira.${skippedNote}`;
+    const now = new Date().toISOString();
+    const newEvent = {
+      id: `evt-${crypto.randomUUID()}`,
+      taskId: tasks[0]?.id ?? null,
+      agentId: lead.id,
+      actorType: 'agent' as const,
+      layer: 'raw' as const,
+      eventType: 'plan_created',
+      summary:
+        tasks.length === 0
+          ? `${lead.displayName} revisou o pedido — as tarefas já existiam.`
+          : `${lead.displayName} planejou ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'} a partir do pedido.`,
+      createdAt: now,
+    };
+    return {
+      ok: true as const,
+      state: { ...state, status: tasks.length > 0 ? 'active' : state.status, tasks: [...dedupedTasks, ...tasks], events: [newEvent, ...state.events] },
+      tasks,
+      summary,
+      agentName: lead.displayName,
+      agentId: lead.id,
+      message: summary,
+      skippedNote: skippedNote.trim(),
+      debateNote: debateNote.trim(),
+    };
   });
+
 
   if (!res.ok) {
     return { ok: false, error: res.error, status: res.status };
@@ -513,12 +624,35 @@ export async function runPlannerFlow(
     agentName?: string;
     agentId?: string;
     skippedNote?: string;
+    debateNote?: string;
+    action?: 'start_turn' | 'no_tasks';
+    pendingCount?: number;
   };
+  // Aprovação ("sim / aprovo / pode começar"): não há plano novo — o
+  // cliente dispara o turno com as tarefas pendentes. Só confirma no
+  // Pedidos que a ordem foi entendida.
+  if (data.action === 'start_turn' || data.action === 'no_tasks') {
+    const ack =
+      data.action === 'start_turn'
+        ? `Combinado — começando a construir agora (${data.pendingCount ?? 0} ${(data.pendingCount ?? 0) === 1 ? 'tarefa pendente' : 'tarefas pendentes'}).`
+        : 'Não há tarefas pendentes para construir. Me diga o que você quer mudar que eu planejo.';
+    try {
+      await insertProjectMessage(supabase, user.id, projectId, 'pedidos', {
+        authorType: 'system',
+        authorName: 'Sistema',
+        content: ack,
+      });
+    } catch (error) {
+      console.error('[pedidos] falha ao gravar confirmação:', error instanceof Error ? error.message : error);
+    }
+    return { ok: true, action: data.action, pendingCount: data.pendingCount ?? 0, tasks: [], summary: ack };
+  }
   const tasks = data.tasks ?? [];
   const summary = data.summary ?? '';
   const agentName = data.agentName ?? 'Planejador';
   const agentId = data.agentId ?? null;
   const skippedNote = data.skippedNote ? ` ${data.skippedNote}` : '';
+  const debateNote = data.debateNote ? ` ${data.debateNote}` : '';
   try {
     await insertProjectMessage(supabase, user.id, projectId, 'pedidos', {
       authorType: 'agent',
@@ -530,11 +664,11 @@ export async function runPlannerFlow(
       authorType: 'agent',
       agentId,
       authorName: agentName,
-      content: `${agentName} planejou ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'}: ${tasks.map((t) => t.title).join(' · ')}${skippedNote}`,
+      content: `${agentName} planejou ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'}: ${tasks.map((t) => t.title).join(' · ')}${skippedNote}${debateNote}`,
       meta: { tag: 'planejamento' },
     });
   } catch (error) {
     console.error('[pedidos] falha ao gravar resumo do plano:', error instanceof Error ? error.message : error);
   }
-  return { ok: true, tasks, summary, agentName, agentId };
+  return { ok: true, tasks, summary, agentName, agentId, debateNote: debateNote.trim() };
 }

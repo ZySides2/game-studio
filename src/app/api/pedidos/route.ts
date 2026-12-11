@@ -107,5 +107,7 @@ export async function POST(req: NextRequest) {
     summary: planned.summary,
     agentName: planned.agentName,
     agentId: planned.agentId ?? null,
+    action: planned.action ?? null,
+    pendingCount: planned.pendingCount ?? 0,
   });
 }
