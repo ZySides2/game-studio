@@ -194,6 +194,7 @@ Deno.serve(async (req) => {
         costUsd: null,
         ok: false,
         errorCode: 'provider',
+        errorDetail: error instanceof Error ? error.message : null,
       });
       errors.push({
         agentId: agent.id,
@@ -248,6 +249,8 @@ Deno.serve(async (req) => {
       replies.push({ agentId: agent.id, name: agent.displayName, text });
     } catch (error) {
       const code = errorCodeOf(error);
+      const providerDetail =
+        error instanceof Error && error.message ? error.message.slice(0, 500) : '';
       await recordUsageEvent(ctx.supabase, {
         ownerId: ctx.user.id,
         agentId: agent.id,
@@ -260,6 +263,7 @@ Deno.serve(async (req) => {
         costUsd: null,
         ok: false,
         errorCode: code,
+        errorDetail: providerDetail,
       });
       if (error && typeof error === 'object' && 'retryAfterSeconds' in error) {
         const seconds = (error as { retryAfterSeconds: number }).retryAfterSeconds ?? 60;

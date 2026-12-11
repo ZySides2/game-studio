@@ -356,6 +356,8 @@ async function attemptPlan(
     });
   } catch (error) {
     const code = errorCodeOf(error);
+    const providerDetail =
+      error instanceof Error && error.message ? error.message.slice(0, 500) : '';
     await recordUsageEvent(supabase, {
       ownerId: user.id,
       agentId: row.id,
@@ -369,6 +371,7 @@ async function attemptPlan(
       costUsd: null,
       ok: false,
       errorCode: code,
+      errorDetail: providerDetail,
     });
     if (error && typeof error === 'object' && 'retryAfterSeconds' in error) {
       const seconds = (error as { retryAfterSeconds: number }).retryAfterSeconds ?? 60;
@@ -405,6 +408,20 @@ async function attemptPlan(
     }
     return { ok: false, agent, failure: { name: row.displayName, message: reason }, persistentNote };
   }
+  // Fase 1, item 4: o evento de uso só é gravado DEPOIS da validação —
+  // antes, um plano inválido (JSON quebrado) contava como sucesso na base
+  // (ok: true) porque a gravação vinha logo após o invoke. Agora o plano
+  // inválido grava ok: false, error_code 'invalid_response' e o detalhe.
+  let parsed: unknown;
+  let parseError: string | null = null;
+  try {
+    parsed = extractJson(result.text);
+  } catch {
+    parseError = 'O planejador não respondeu em JSON válido.';
+  }
+  const validated = parseError === null ? validatePlan(parsed) : null;
+  const validationError =
+    parseError ?? (validated !== null && 'error' in validated ? validated.error : null);
   await recordUsageEvent(supabase, {
     ownerId: user.id,
     agentId: row.id,
@@ -421,18 +438,16 @@ async function attemptPlan(
       row.priceInPer1m,
       row.priceOutPer1m,
     ),
-    ok: true,
+    ok: validationError === null,
+    ...(validationError === null
+      ? {}
+      : { errorCode: 'invalid_response', errorDetail: validationError }),
   });
-
-  let parsed: unknown;
-  try {
-    parsed = extractJson(result.text);
-  } catch {
-    return { ok: false, agent, failure: { name: row.displayName, message: 'O planejador não respondeu em JSON válido.' } };
+  if (parseError !== null) {
+    return { ok: false, agent, failure: { name: row.displayName, message: parseError } };
   }
-  const validated = validatePlan(parsed);
-  if ('error' in validated) {
-    return { ok: false, agent, failure: { name: row.displayName, message: `Plano inválido: ${validated.error}` } };
+  if (validated === null || 'error' in validated) {
+    return { ok: false, agent, failure: { name: row.displayName, message: `Plano inválido: ${validated !== null ? validated.error : 'Plano inválido.'}` } };
   }
   return { ok: true, agent, drafts: validated.tasks };
 }

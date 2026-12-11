@@ -158,7 +158,9 @@ export function translateErrorCode(code: string): string {
     case 'timeout':
       return 'A resposta demorou demais. Tente de novo.';
     case 'provider_400':
-      return 'O provedor recusou a chamada (HTTP 400). Verifique o nome do modelo e se a chave é desse provedor.';
+      return 'O provedor recusou a resposta (HTTP 400 — o formato JSON não passou na validação dele).';
+    case 'invalid_response':
+      return 'A resposta veio num formato inválido. O agente tenta de novo com o erro exato.';
     case 'provider_401':
     case 'provider_403':
       return 'O provedor recusou a chave (HTTP 401/403). Confira a chave cadastrada.';
@@ -345,6 +347,28 @@ async function callGoogle(agent: AgentConfig, input: InvokeInput): Promise<Invok
  * continuam com json_object, o modo universal; mandar json_schema para
  * eles quebraria as chamadas.
  */
+/**
+ * Raciocínio do Groq (console.groq.com/docs/reasoning, verificado
+ * 2026-12-11): gpt-oss-20b/120b e qwen3.8-27b aceitam `reasoning_effort`
+ * low/medium/high; o padrão é medium. Sem ele, o `lowThinking` não fazia
+ * nada no Groq — o modelo pensava com esforço médio e o pensamento
+ * comia o teto de saída (foi o que quebrou os testes de turno com
+ * resposta vazia em 6144 tokens). O gate é o mesmo do structured output:
+ * só Groq + gpt-oss/qwen3.8 — valores fora do conjunto suportado são
+ * rejeitados com 400, então nunca se manda para outro modelo/provedor.
+ */
+export function groqReasoningEffort(
+  agent: AgentConfig,
+  lowThinking: boolean
+): 'low' | null {
+  if (!lowThinking) return null;
+  const base = (agent.baseUrl ?? '').toLowerCase();
+  const model = agent.modelName.toLowerCase();
+  const isGroq = base.includes('groq.com');
+  const supportsReasoning = model.includes('gpt-oss') || model.includes('qwen3.8');
+  return isGroq && supportsReasoning ? 'low' : null;
+}
+
 function groqStructuredOutput(
   agent: AgentConfig,
   schema: unknown
@@ -375,6 +399,8 @@ async function callOpenAiCompatible(
   const messages: { role: string; content: string }[] = [];
   if (input.system) messages.push({ role: 'system', content: input.system });
   for (const m of input.messages) messages.push({ role: m.role, content: m.content });
+  // Fase 1, item 4: raciocínio mínimo no Groq (lowThinking fazia nada lá).
+  const reasoningEffort = groqReasoningEffort(agent, input.lowThinking ?? false);
   let res: Response;
   try {
     res = await fetch(`${baseUrl}/chat/completions`, {
@@ -387,6 +413,7 @@ async function callOpenAiCompatible(
         model: agent.modelName,
         ...(input.maxOutputTokens ? { max_tokens: input.maxOutputTokens } : {}),
         ...(input.jsonSchema ? { response_format: groqStructuredOutput(agent, input.jsonSchema) } : {}),
+        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
         messages,
       }),
     });

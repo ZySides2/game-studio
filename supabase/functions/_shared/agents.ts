@@ -349,6 +349,21 @@ export interface RecordUsageInput {
   costUsd: number | null;
   ok: boolean;
   errorCode?: string | null;
+  /**
+   * Detalhe legível do erro (Fase 1, item 4): os primeiros ~300 caracteres
+   * do corpo do erro do provedor — ex.: o json_validate_failed do Groq
+   * com o failed_generation. Cortado aqui, não em cada call site.
+   */
+  errorDetail?: string | null;
+}
+
+/** Teto do error_detail: 300 caracteres; vazio vira null. */
+export const MAX_ERROR_DETAIL_CHARS = 300;
+
+export function capErrorDetail(text: string | null | undefined): string | null {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  return trimmed ? trimmed.slice(0, MAX_ERROR_DETAIL_CHARS) : null;
 }
 
 /** Grava um evento de uso. Nunca lança: falha de gravação não pode quebrar a resposta. */
@@ -370,6 +385,7 @@ export async function recordUsageEvent(
       cost_usd: input.costUsd,
       ok: input.ok,
       error_code: input.errorCode ?? null,
+      error_detail: capErrorDetail(input.errorDetail),
     });
     if (error) console.error('[usage_events] falha ao gravar:', error.message);
   } catch (err) {

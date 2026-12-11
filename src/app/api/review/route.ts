@@ -297,6 +297,8 @@ export async function POST(req: NextRequest) {
     });
   } catch (error) {
     const code = errorCodeOf(error);
+    const providerDetail =
+      error instanceof Error && error.message ? error.message.slice(0, 500) : '';
     await recordUsageEvent(ctx.supabase, {
       ownerId: ctx.user.id,
       agentId: row.id,
@@ -310,6 +312,7 @@ export async function POST(req: NextRequest) {
       costUsd: null,
       ok: false,
       errorCode: code,
+      errorDetail: providerDetail,
     });
     return NextResponse.json({ ok: false, error: translateErrorCode(code) }, { status: 502 });
   }

@@ -1426,6 +1426,7 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
       costUsd: null,
       ok: false,
       errorCode: code,
+      errorDetail: providerDetail,
     });
     const is429 = error instanceof RateLimitError;
     // Falha TRANSITÓRIA do provedor (429, 413, 5xx, timeout): o laço pode
@@ -1612,20 +1613,6 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
     : { ok: false as const, error: 'A resposta do modelo não trouxe JSON válido.' };
 
   if (!validated.ok) {
-    await recordUsageEvent(supabase, {
-      ownerId,
-      agentId: row.id,
-      agentName: row.displayName,
-      providerKind: row.providerKind,
-      modelName: row.modelName,
-      projectId: state.id,
-      kind: 'turno',
-      inputTokens: result.usage.inputTokens,
-      outputTokens: result.usage.outputTokens,
-      costUsd: turnCost,
-      ok: false,
-      errorCode: 'provider',
-    });
     const attemptCount = nextTask.attemptCount + 1;
     const blocked = attemptCount >= nextTask.maxAttempts;
     const successorCtx = blocked
@@ -1666,6 +1653,24 @@ export async function runLiveTurn(input: RunLiveTurnInput): Promise<LiveTurnResu
     const qualityErrorDetail = triedSummary
       ? `${validated.error} ${triedSummary}`
       : validated.error;
+    // Fase 1, item 4: resposta inválida não é mais 'provider' — o código
+    // próprio é 'invalid_response' e o detalhe vai para error_detail, para
+    // o diagnóstico não misturar validação local com erro do provedor.
+    await recordUsageEvent(supabase, {
+      ownerId,
+      agentId: row.id,
+      agentName: row.displayName,
+      providerKind: row.providerKind,
+      modelName: row.modelName,
+      projectId: state.id,
+      kind: 'turno',
+      inputTokens: result.usage.inputTokens,
+      outputTokens: result.usage.outputTokens,
+      costUsd: turnCost,
+      ok: false,
+      errorCode: 'invalid_response',
+      errorDetail: qualityErrorDetail,
+    });
     const qualityDesignation = blocked
       ? null
       : designateQualityNext(

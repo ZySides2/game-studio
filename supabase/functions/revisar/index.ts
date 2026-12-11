@@ -297,6 +297,8 @@ Deno.serve(async (req) => {
     });
   } catch (error) {
     const code = errorCodeOf(error);
+    const providerDetail =
+      error instanceof Error && error.message ? error.message.slice(0, 500) : '';
     await recordUsageEvent(ctx.supabase, {
       ownerId: ctx.user.id,
       agentId: row.id,
@@ -310,6 +312,7 @@ Deno.serve(async (req) => {
       costUsd: null,
       ok: false,
       errorCode: code,
+      errorDetail: providerDetail,
     });
     return json({ ok: false, error: translateErrorCode(code) }, 502);
   }

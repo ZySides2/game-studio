@@ -137,6 +137,8 @@ Deno.serve(async (req) => {
   } catch (error) {
     const latencyMs = Date.now() - startedAt;
     const code = errorCodeOf(error);
+    const providerDetail =
+      error instanceof Error && error.message ? error.message.slice(0, 500) : '';
     await recordUsageEvent(ctx.supabase, {
       ownerId: ctx.user.id,
       agentId: agent.id,
@@ -149,6 +151,7 @@ Deno.serve(async (req) => {
       costUsd: null,
       ok: false,
       errorCode: code,
+      errorDetail: providerDetail,
     });
     if (error && typeof error === 'object' && 'retryAfterSeconds' in error) {
       const seconds = (error as { retryAfterSeconds: number }).retryAfterSeconds ?? 60;
