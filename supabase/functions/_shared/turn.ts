@@ -55,7 +55,20 @@ export interface LiveTurnResult {
   pedidos: string | null;
 }
 
-const MAX_TURN_OUTPUT_TOKENS = 6144;
+/**
+ * Teto de saída do turno (16384 desde 10/12/2026; era 6144). O teto cobre
+ * raciocínio + JSON juntos: os modelos Groq gpt-oss pensam antes de responder
+ * e o pensamento conta nos tokens de saída (docs da Groq: o raciocínio é
+ * "part of the token output" e max_completion_tokens limita raciocínio +
+ * resposta). Com 6144, o jogo cresceu até o JSON (main.js inteiro + arquivo
+ * novo + checkpoint, ~3,5 mil tokens) mais o raciocínio não caber mais: o
+ * provedor cortava a geração no meio do JSON e devolvia HTTP 400
+ * json_validate_failed (tarefa 13, os dois Groq — o 20b com failed_generation
+ * vazio, o 120b com o checkpoint parcial). A geração real fica em ~6-7 mil
+ * tokens, abaixo do TPM gratuito da Groq (8 mil/min). Se voltar a falhar por
+ * teto, o próximo passo é reasoning_effort 'low' no adapter (ver docs/05).
+ */
+const MAX_TURN_OUTPUT_TOKENS = 16384;
 const MAX_PROMPT_FILES_CHARS = 40000;
 const MAX_FILE_CONTENT_CHARS = 12000;
 const MAX_MODIFIED_FILES = 6;

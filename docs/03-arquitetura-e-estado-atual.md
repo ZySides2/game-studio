@@ -68,7 +68,7 @@ Cada projeto é UMA linha em `studio_projects` com o estado completo (`StudioPro
 ## Fluxo de um turno (live, Fase 4)
 1. Cliente chama `POST /api/turn` com `{ projectId, action: 'run_next_turn' }`.
 2. A rota carrega os agentes de `ai_agents` com o uso de hoje (`attachTodayUsage`) e chama `runLiveTurn`.
-3. O turno escolhe a próxima tarefa elegível e o agente com menor % do orçamento do dia (desempate: quem trabalhou há mais tempo), descriptografa só a chave dele e chama o provedor exigindo checkpoint v2 em JSON (máx. 6144 tokens de saída, `lowThinking`).
+3. O turno escolhe a próxima tarefa elegível e o agente com menor % do orçamento do dia (desempate: quem trabalhou há mais tempo), descriptografa só a chave dele e chama o provedor exigindo checkpoint v2 em JSON (máx. 16384 tokens de saída, `lowThinking`).
 4. Resposta válida → arquivos aplicados (versões +1), checkpoint `ready_for_validation`, tarefa em `validating`, `usage_events` com `kind = 'turno'` e tokens reais, mensagem na Equipe (“assumiu”). Resposta inválida ou erro do provedor → `attempt_count` +1 e outro agente assume com a nota do antecessor; 429 grava `cooldown_until`.
 5. O dashboard muda para Preview; o harness testa o jogo no iframe e envia o relatório para `POST /api/harness`. O servidor aprova (tarefa `completed`, capa em `cover_data_url`) ou reprova (novo turno, outra estratégia ou pausa com chamado à usuária). As mensagens da Equipe/Pedidos só são gravadas depois do estado salvo, para um 409 não deixar mensagens órfãs.
 
