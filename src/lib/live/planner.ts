@@ -180,7 +180,49 @@ export function validatePlan(raw: unknown): { tasks: PlanTaskDraft[] } | { error
   return { tasks: drafts };
 }
 
-function toProjectTasks(drafts: PlanTaskDraft[], state: StudioProjectState): ProjectTask[] {
+/**
+ * Higieniza as dependências de um plano já com ids: some qualquer
+ * dependsOn que não aponte para uma tarefa real (do próprio plano ou
+ * já existente no jogo) e qualquer autodependência. Nunca lança; uma
+ * dependência fantasma não invalida o plano — só é descartada.
+ *
+ * Provado 2026-12-11 ~04:51: o "Battle 2d teste" travou em "Nenhuma
+ * tarefa elegível" porque a tarefa 5 ("Power-up collection for path
+ * opening", task-84cdb6bf) dependia de "task-1baf460f", um id que não
+ * existe no projeto — o planejador inventou o código ao juntar os dois
+ * planos do debate. Como o seletor de turno só considera elegível a
+ * tarefa cujas dependências estão concluídas, a cadeia 5→6→7 ficou
+ * bloqueada para sempre. Devolve quantas dependências foram removidas
+ * para o plano poder registrar o ocorrido na Equipe. Pura — testável.
+ */
+export function sanitizeTaskDependencies(
+  tasks: ProjectTask[],
+  existingTaskIds: Iterable<string> = []
+): { tasks: ProjectTask[]; dropped: number } {
+  const valid = new Set<string>(existingTaskIds);
+  for (const t of tasks) valid.add(t.id);
+  let dropped = 0;
+  const cleaned = tasks.map((t) => {
+    const deps = t.dependsOn.filter((dep) => {
+      if (dep === t.id) {
+        dropped++;
+        return false;
+      }
+      if (!valid.has(dep)) {
+        dropped++;
+        return false;
+      }
+      return true;
+    });
+    return deps.length === t.dependsOn.length ? t : { ...t, dependsOn: deps };
+  });
+  return { tasks: cleaned, dropped };
+}
+
+export function toProjectTasks(
+  drafts: PlanTaskDraft[],
+  state: StudioProjectState
+): { tasks: ProjectTask[]; droppedDependencies: number } {
   const baseOrder =
     state.tasks.reduce((m, t) => Math.max(m, t.sequenceOrder), 0) + 1;
   // Um pedido repetido não duplica as tarefas: ignora rascunhos cujo
@@ -196,7 +238,7 @@ function toProjectTasks(drafts: PlanTaskDraft[], state: StudioProjectState): Pro
   }
   const keptIndices = new Set(kept.map((k) => k.i));
   const ids = new Map(kept.map((k) => [k.i, `task-${crypto.randomUUID().slice(0, 8)}`]));
-  return kept.map(({ d, i }, j) => {
+  const built = kept.map(({ d, i }, j) => {
     const deps = (d as unknown as { _deps?: number[] })._deps ?? [];
     return {
       id: ids.get(i)!,
@@ -221,6 +263,18 @@ function toProjectTasks(drafts: PlanTaskDraft[], state: StudioProjectState): Pro
       lastQualityError: null,
     };
   });
+  // Última trava da validação do plano: nenhum id fantasma sai daqui.
+  // Os índices de depends_on já foram resolvidos para ids acima, mas a
+  // fusão dos dois planos do debate pode trazer um id que não existe no
+  // jogo (Battle 2d teste, tarefa 5 → task-1baf460f) — e uma dependência
+  // assim trava a cadeia inteira no seletor de turno. Depender de uma
+  // tarefa já existente no jogo continua válido (ex.: tarefa nova que
+  // continua um trabalho concluído).
+  const { tasks, dropped } = sanitizeTaskDependencies(
+    built,
+    state.tasks.map((t) => t.id)
+  );
+  return { tasks, droppedDependencies: dropped };
 }
 
 function buildPlanPrompt(state: StudioProjectState, request: string): { system: string; user: string } {
@@ -641,15 +695,20 @@ export async function runPlannerFlow(
       dedupedTasks.push(t);
     }
     const cleanState = { ...state, tasks: dedupedTasks };
-    const tasks = toProjectTasks(drafts, cleanState);
+    const { tasks, droppedDependencies } = toProjectTasks(drafts, cleanState);
     const lead = successes[0]!.agent;
     const skippedNote = pausedNotes.length > 0 ? ` ${pausedNotes.join(' ')}` : '';
-    const debateNote =
+    let debateNote =
       results.length > 1
         ? successes.length > 1
           ? ` Debate: ${successes.map((s) => `${s.agent.displayName} propôs ${s.drafts.length}`).join(' e ')} — uni os dois planos em ${tasks.length} ${tasks.length === 1 ? 'tarefa' : 'tarefas'}${duplicatesRemoved > 0 ? ` (${duplicatesRemoved} duplicada(s) removida(s))` : ''}.`
           : ` Debate: ${results.filter((r) => !r.ok).map((r) => r.agent.displayName).join(' e ')} não conseguiu planejar — segui com o plano do ${lead.displayName}.`
         : '';
+    // Uma linha na Equipe quando o plano trouxe dependência fantasma —
+    // a usuária vê que algo foi descartado, sem o plano falhar por isso.
+    if (droppedDependencies > 0) {
+      debateNote += ` Removi ${droppedDependencies} ${droppedDependencies === 1 ? 'dependência' : 'dependências'} que apontava(m) para uma tarefa inexistente.`;
+    }
     const summary =
       tasks.length === 0
         ? `Essas tarefas já existem no jogo — nada de novo para planejar.${skippedNote}`
